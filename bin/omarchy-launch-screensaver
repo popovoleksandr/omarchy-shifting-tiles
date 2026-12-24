@@ -91,11 +91,14 @@ wait_for_screensaver_window() {
   return 1
 }
 
+# Every window gets this script's process id as its --session, the one number
+# they all know: from it they split the pictures between the monitors the same
+# way, so that no picture is on two monitors at once.
 while read -r m special; do
   hypr_focus_monitor "$m"
   # Share a special workspace that is already showing, like the scratchpad, so it is still open afterwards.
   workspace=${special:-special:screensaver-$m}
-  hypr_exec "$app" run --app-id org.omarchy.screensaver --monitor "$m"
+  hypr_exec "$app" run --app-id org.omarchy.screensaver --monitor "$m" --session "$$"
   wait_for_screensaver_window && hypr_focus_window "$screensaver_address"
 done < <(hyprctl monitors -j | jq -r '.[] | "\(.name) \(.specialWorkspace.name)"')
 

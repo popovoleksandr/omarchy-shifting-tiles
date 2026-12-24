@@ -69,6 +69,22 @@ the only logo on screen.
 `omarchy-shifting-tiles pictures` prints the folder and how many pictures it
 found; `omarchy-shifting-tiles status` shows everything in use.
 
+No picture is on screen twice at the same time, as long as the folder holds
+at least as many pictures as there are tiles:
+
+- a tile waits for the next picture to be decoded rather than repeat one, and
+  a picture still sliding out of one tile does not slide into another;
+- a picture comes back only after the rest of the folder has had its turn;
+- files that are byte for byte copies of another (`photo (1).jpg` beside
+  `photo.jpg`) are left out, and `status` says how many;
+- with several monitors, each one takes its own share of the folder, drawn
+  afresh at every start, so two monitors do not show the same picture either.
+  That takes 8 pictures more than a full grid for every monitor; with fewer,
+  the monitors all draw on the whole folder.
+
+A folder with fewer pictures than tiles does get repeats, spread as evenly as
+they can be.
+
 ## Settings
 
 `~/.config/omarchy-shifting-tiles/config.toml`, read each time the
@@ -124,13 +140,16 @@ the menu entries, and keeps your settings file.
 `bin/omarchy-launch-screensaver` mirrors Omarchy's launcher: it focuses each
 monitor in turn, starts one `omarchy-shifting-tiles run` window there with the
 Wayland app id `org.omarchy.screensaver`, and waits for Hyprland's
-`openwindow` event before moving on. Omarchy's own window rules then make the
+`openwindow` event before moving on. Every window gets the same `--session`
+number, from which they work out the same split of the pictures between the
+monitors. Omarchy's own window rules then make the
 window fullscreen and floating, and its idle service tracks it like the stock
 one: closing the windows before the lock deadline counts as activity.
 
 Each window is a GTK 4 widget that draws with the GPU through GSK. Pictures
 are decoded in a background thread, scaled down to what a tile needs, and
-kept in a rotating pool. The window ends itself on input, when another window
+kept in a rotating pool: a picture leaves it once it has been on screen, and
+the next one from a shuffled list takes its place. The window ends itself on input, when another window
 or the lock screen takes the focus, and takes the other monitors' windows
 down with it.
 

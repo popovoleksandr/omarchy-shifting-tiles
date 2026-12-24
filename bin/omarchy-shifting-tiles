@@ -20,7 +20,9 @@ Subcommands:
 """
 
 import argparse
+import collections
 import fnmatch
+import hashlib
 import json
 import os
 import random
@@ -78,6 +80,7 @@ DEFAULTS = {
 }
 
 BRANDING_KEY = "<omarchy-branding>"
+SPARE = 8  # pictures to have beyond a full grid, so a shift always has a new one to bring in
 
 
 # --------------------------------------------------------------------------- settings
@@ -214,8 +217,50 @@ def theme_backgrounds(all_themes=False):
     return sorted(found)
 
 
-def collect_pictures(cfg):
-    """Pictures from the configured folder; the theme's backgrounds when it has none."""
+def drop_identical(paths, copies=None):
+    """Leave out files that are byte for byte the same as an earlier one, such
+    as "photo (1).jpg" beside "photo.jpg", so one picture is not shown twice.
+
+    Only files of the same size are opened, and read through only when they
+    also start alike, so a folder without copies costs next to nothing. The
+    files left out are added to `copies`, when given."""
+    def size(path):
+        try:
+            return path.stat().st_size
+        except OSError:
+            return None
+
+    def digest(path, limit=None):
+        try:
+            with open(path, "rb") as handle:
+                if limit:
+                    return hashlib.blake2b(handle.read(limit)).digest()
+                return hashlib.file_digest(handle, "blake2b").digest()
+        except OSError:
+            return None
+
+    def alike(items, key):
+        found = {}
+        for item in items:
+            value = key(item)
+            if value is not None:
+                found.setdefault(value, []).append(item)
+        return [group for group in found.values() if len(group) > 1]
+
+    dropped = set()
+    for same_size in alike(paths, size):
+        for same_start in alike(same_size, lambda path: digest(path, 65536)):
+            for same in alike(same_start, digest):
+                dropped.update(same[1:])
+    if copies is not None:
+        copies.extend(path for path in paths if path in dropped)
+    return [path for path in paths if path not in dropped]
+
+
+def collect_pictures(cfg, copies=None):
+    """Pictures from the configured folder; the theme's backgrounds when it has none.
+
+    Identical copies of a picture are left out (and added to `copies`, when given)."""
     folder = expand(cfg["pictures"])
     exts = picture_extensions()
     patterns = [str(p).lower() for p in cfg.get("exclude") or []]
@@ -233,7 +278,7 @@ def collect_pictures(cfg):
     if not found and cfg.get("fallback_to_theme", True):
         found = theme_backgrounds(bool(cfg.get("all_themes", False)))
         source = "theme"
-    return sorted(found), source
+    return drop_identical(sorted(found), copies), source
 
 
 # --------------------------------------------------------------------------- rendering
@@ -311,7 +356,11 @@ def texture_from_pixbuf(pixbuf):
 
 
 class ImageStore:
-    """Keeps a bounded pool of decoded pictures, refilled from a shuffled list."""
+    """Keeps a bounded pool of decoded pictures, refilled from a shuffled list.
+
+    A picture leaves the pool once it has been on screen, and returns when the
+    loader has been round the rest of the list, so none comes back while
+    others are still waiting for their turn."""
 
     def __init__(self, paths, target, pool, rng, initial_burst=16):
         self.paths = list(paths)
@@ -319,6 +368,9 @@ class ImageStore:
         self.target = target
         self.pool = max(1, min(pool, len(self.paths))) if self.paths else 0
         self.textures = {}
+        self.turn = {}         # path -> when it last went on screen, as a running count
+        self.turns = 0
+        self.had_turn = set()  # pictures in the pool that have been on screen since they were loaded
         self.position = 0
         self.pending = 0
         self.failed = set()
@@ -328,8 +380,18 @@ class ImageStore:
         self.stopped = False
         self.thread = None
 
-    def ready_paths(self):
-        return list(self.textures)
+    def took_turn(self, path):
+        """Note that a picture went on screen."""
+        self.turns += 1
+        self.turn[path] = self.turns
+        self.had_turn.add(path)
+
+    def last_turn(self, path):
+        return self.turn.get(path, 0)
+
+    def complete(self):
+        """True once every picture there is has been loaded: no new one will turn up."""
+        return len(self.textures) + len(self.failed) >= len(self.paths)
 
     def _next_path(self):
         with self.lock:
@@ -395,14 +457,14 @@ class ImageStore:
             self._register(path, decode_picture(path, self.target))
 
     def rotate(self, keep):
-        """Drop one picture nobody shows so the loader fetches a fresh one."""
+        """Drop the pictures that have had their turn and are not in `keep`, so
+        the loader fetches fresh ones in their place."""
         if len(self.paths) - len(self.failed) <= self.pool:
             return
         with self.lock:
-            for path in list(self.textures):
-                if path not in keep:
-                    del self.textures[path]
-                    break
+            for path in [p for p in self.textures if p in self.had_turn and p not in keep]:
+                del self.textures[path]
+                self.had_turn.discard(path)
         self.wake.set()
 
     def stop(self):
@@ -434,13 +496,14 @@ class Drift:
 
 
 class Content:
-    __slots__ = ("texture", "path", "branding", "wide")
+    __slots__ = ("texture", "path", "branding", "wide", "repeat")
 
-    def __init__(self, texture=None, path=None, branding=False, wide=False):
+    def __init__(self, texture=None, path=None, branding=False, wide=False, repeat=False):
         self.texture = texture
         self.path = path
         self.branding = branding
         self.wide = wide
+        self.repeat = repeat  # already on another tile: the folder has too few pictures
 
 
 class Tile:
@@ -580,32 +643,51 @@ class Scene:
     def is_wide(self, texture):
         return texture.get_width() / max(1, texture.get_height()) >= self.wide_from
 
-    def shown_paths(self):
-        return {tile.current.path for tile in self.tiles if tile.current is not None}
+    def on_screen(self):
+        """Paths of the pictures resting on a tile, and of those still sliding out of one."""
+        resting = {tile.current.path for tile in self.tiles if tile.current is not None}
+        leaving = {layer[0].path for tile in self.tiles for layer in tile.previous}
+        return resting, leaving
 
-    def pick_content(self, avoid, prefer=None):
-        """A random ready picture; prefer "wide" or "tall" ones when asked and possible."""
-        ready = self.store.ready_paths() if self.store else []
-        if not ready:
+    def pick_content(self, prefer=None, besides=(), repeat=True):
+        """A ready picture that is nowhere on screen, and not in `besides`.
+
+        Of those, a "wide" or "tall" one when asked and possible, and among
+        them one of those that have waited longest for a turn. None while the
+        loader still has pictures to bring, or one is still sliding out: the
+        caller tries again later rather than show a picture twice. One that is
+        already up comes back only when the folder has too few pictures to go
+        round, and with repeat=False not even then."""
+        store = self.store
+        textures = store.textures if store else {}
+        if not textures:
             return None
-        textures = self.store.textures
+        resting, leaving = self.on_screen()
+        resting.update(besides)
+        choices = [path for path in textures if path not in resting and path not in leaving]
+        repeating = not choices
+        if repeating:
+            if not repeat or not store.complete() or any(path not in resting for path in textures):
+                return None
+            choices = [path for path in textures if path not in besides] or list(textures)
+        if prefer is not None:
+            wide = prefer == "wide"
+            choices = [path for path in choices if self.is_wide(textures[path]) == wide] or choices
+        if repeating:
+            # Fewer pictures than tiles: repeat the ones with the fewest copies up.
+            copies = collections.Counter(tile.current.path for tile in self.tiles if tile.current is not None)
+            fewest = min(copies[path] for path in choices)
+            choices = [path for path in choices if copies[path] == fewest]
+        choices.sort(key=store.last_turn)
+        path = self.rng.choice(choices[:(len(choices) + 1) // 2])
+        texture = textures[path]
+        return Content(texture, path, False, self.is_wide(texture), repeating)
 
-        def fits(path, pref):
-            texture = textures.get(path)
-            if texture is None:
-                return False
-            if pref is None:
-                return True
-            return self.is_wide(texture) if pref == "wide" else not self.is_wide(texture)
-
-        for exclusions, pref in ((avoid, prefer), (avoid, None), (set(), prefer), (set(), None)):
-            choices = [path for path in ready if path not in exclusions and fits(path, pref)]
-            if choices:
-                path = self.rng.choice(choices)
-                texture = textures.get(path)
-                if texture is not None:
-                    return Content(texture, path, False, self.is_wide(texture))
-        return None
+    def place(self, tile, content, now, kind, direction, duration, previous=None):
+        """Put a picture on a tile, which counts as its turn."""
+        tile.show(content, now, kind, direction, duration, self.new_drift(now), previous)
+        if self.store is not None and not content.branding:
+            self.store.took_turn(content.path)
 
     def logo_content(self):
         return Content(None, BRANDING_KEY, True, True)
@@ -626,10 +708,8 @@ class Scene:
     def rotate_store(self):
         if self.store is None:
             return
-        keep = self.shown_paths()
-        for tile in self.tiles:
-            keep.update(layer[0].path for layer in tile.previous)
-        self.store.rotate(keep)
+        resting, leaving = self.on_screen()
+        self.store.rotate(resting | leaving)
 
     def update(self, now, width, height):
         self.now = now
@@ -654,7 +734,7 @@ class Scene:
                     row = self.rows // 2
                     span = 2 if self.columns > 1 else 1
                     col = max(0, (self.columns - span) // 2)
-                    self.add_tile(col, row, span).show(self.logo_content(), now, "fade", (0, 1), duration, self.new_drift(now), [])
+                    self.place(self.add_tile(col, row, span), self.logo_content(), now, "fade", (0, 1), duration, [])
                 return
             self.fill_one(now, free, duration)
             self.next_fill = now + 0.09
@@ -668,10 +748,9 @@ class Scene:
 
     def fill_one(self, now, free, duration):
         row, col = self.rng.choice(free)
-        avoid = self.shown_paths()
-        content = self.pick_content(avoid)
+        content = self.pick_content()
         if content is None:
-            return
+            return  # the loader has not caught up yet: wait rather than repeat a picture
         span = 1
         if self.wants_two_cells(content):
             free_set = set(free)
@@ -690,13 +769,18 @@ class Scene:
                 row, col = self.rng.choice(pairs)
                 span = 2
             else:
-                tall = self.pick_content(avoid, "tall")
+                # A tall picture suits this single cell better, but not one that
+                # is already up in place of one that is not.
+                tall = self.pick_content("tall", repeat=content.repeat)
                 if tall is not None and not tall.wide:
                     content = tall
         tile = self.add_tile(col, row, span)
-        tile.show(content, now, "push", self.rng.choice(self.DIRECTIONS), duration, self.new_drift(now), [])
+        self.place(tile, content, now, "push", self.rng.choice(self.DIRECTIONS), duration, [])
 
     def shift(self, now, duration):
+        # First let go of the pictures that have slid out since the last shift,
+        # so that none of them is picked again here.
+        self.rotate_store()
         min_age = duration + 2.0
         candidates = [t for t in self.tiles if not t.transitioning(now) and now - t.changed_at > min_age]
         if not candidates:
@@ -716,17 +800,15 @@ class Scene:
         else:
             tile = self.rng.choice(oldest)
 
-        avoid = self.shown_paths()
-        if tile.current is not None:
-            avoid.add(tile.current.path)
+        own = {tile.current.path} if tile.current is not None else set()
         if logo_due:
             content = self.logo_content()
         else:
             # Mostly keep the tile's shape, so the layout settles rather than churns.
             prefer = ("wide" if tile.span == 2 else "tall") if self.rng.random() < 0.6 else None
-            content = self.pick_content(avoid, prefer)
+            content = self.pick_content(prefer, own)
         if content is None:
-            return
+            return  # nothing new to show just now; the next shift tries again
 
         kind = self.transition_kind()
         direction = self.rng.choice(self.DIRECTIONS)
@@ -738,13 +820,12 @@ class Scene:
                 self.merge(tile, neighbour, content, now, kind, direction, duration)
             else:
                 # No room to widen: a tall picture if there is one, else crop this one.
-                tall = self.pick_content(avoid, "tall")
+                tall = self.pick_content("tall", own, repeat=content.repeat)
                 if tall is not None and not tall.wide and not content.branding:
                     content = tall
-                tile.show(content, now, kind, direction, duration, self.new_drift(now))
+                self.place(tile, content, now, kind, direction, duration)
         else:
-            tile.show(content, now, kind, direction, duration, self.new_drift(now))
-        self.rotate_store()
+            self.place(tile, content, now, kind, direction, duration)
 
     def mergeable_neighbour(self, tile, now, min_age):
         options = []
@@ -762,22 +843,20 @@ class Scene:
         col, row = min(a.col, b.col), a.row
         self.remove_tile(a)
         self.remove_tile(b)
-        self.add_tile(col, row, 2).show(content, now, kind, direction, duration, self.new_drift(now), previous)
+        self.place(self.add_tile(col, row, 2), content, now, kind, direction, duration, previous)
 
     def split(self, tile, content, now, kind, direction, duration):
         """A wide tile slides out as two single pictures slide in."""
-        avoid = self.shown_paths()
-        avoid.add(content.path)
-        second = self.pick_content(avoid, "tall")
+        second = self.pick_content("tall", {content.path})
         if second is None:
-            tile.show(content, now, kind, direction, duration, self.new_drift(now))
+            self.place(tile, content, now, kind, direction, duration)
             return
         previous = [tile.layer()]
         col, row = tile.col, tile.row
         self.remove_tile(tile)
         first, other = (content, second) if self.rng.random() < 0.5 else (second, content)
-        self.add_tile(col, row, 1).show(first, now, kind, direction, duration, self.new_drift(now), list(previous))
-        self.add_tile(col + 1, row, 1).show(other, now, kind, direction, duration, self.new_drift(now), list(previous))
+        self.place(self.add_tile(col, row, 1), first, now, kind, direction, duration, list(previous))
+        self.place(self.add_tile(col + 1, row, 1), other, now, kind, direction, duration, list(previous))
 
     # ----- drawing
 
@@ -885,12 +964,58 @@ def build_scene(cfg, seed=None):
     return Scene(cfg, colors, branding_text(cfg), seed)
 
 
-def make_store(scene, cfg, scale, rng, tile_count):
-    paths, source = collect_pictures(cfg)
+def monitor_cells(cfg, display):
+    """How many cells the grid has on each monitor, by connector name."""
+    cells = {}
+    monitors = display.get_monitors()
+    for index in range(monitors.get_n_items()):
+        monitor = monitors.get_item(index)
+        geometry = monitor.get_geometry()
+        columns, rows = Scene.grid_dimension(cfg, geometry.width, geometry.height)
+        cells[monitor.get_connector() or f"monitor-{index}"] = columns * rows
+    return cells
+
+
+def monitor_share(paths, cells, name, session):
+    """The pictures for the monitor `name` when several monitors run the
+    screensaver, so that no picture is on two of them at once.
+
+    `cells` is the grid size of every monitor, and `session` a number the
+    launcher gives all the windows alike: from it each window makes the same
+    shuffle and takes its own stretch of it, a grid's worth plus an even share
+    of the rest. With too few pictures to give every monitor SPARE more than
+    its grid holds, they all draw on the whole folder instead."""
+    names = sorted(cells)
+    rest = len(paths) - sum(cells.values())
+    if len(names) < 2 or name not in cells or rest < SPARE * len(names):
+        return paths
+
+    def start(place):
+        return sum(cells[n] for n in names[:place]) + rest * place // len(names)
+
+    order = sorted(paths)
+    random.Random(session).shuffle(order)
+    place = names.index(name)
+    return order[start(place):start(place + 1)]
+
+
+def make_store(scene, cfg, scale, rng, tile_count, share=None):
+    """The picture store for one window. `share` is (cells, name, session) for
+    monitor_share when the launcher started a window on every monitor."""
+    copies = []
+    paths, source = collect_pictures(cfg, copies)
     if not paths:
         print(f"{NAME}: no pictures found in {expand(cfg['pictures'])} or the theme", file=sys.stderr)
+    if copies:
+        names = ", ".join(path.name for path in copies[:5]) + (", ..." if len(copies) > 5 else "")
+        print(f"{NAME}: left out {len(copies)} identical cop{'y' if len(copies) == 1 else 'ies'} of other pictures: {names}", file=sys.stderr)
+    if share is not None:
+        mine = monitor_share(paths, *share)
+        if len(mine) < len(paths):
+            print(f"{NAME}: {len(mine)} of {len(paths)} pictures are this monitor's share", file=sys.stderr)
+        paths = mine
     # At least enough pictures for every cell, so nothing repeats on screen needlessly.
-    pool = max(int(cfg.get("pool") or 24), tile_count + 8)
+    pool = max(int(cfg.get("pool") or 24), tile_count + SPARE)
     store = ImageStore(paths, scene.texture_target(scale), pool, rng, initial_burst=tile_count + 4)
     scene.store = store
     return store, source
@@ -945,7 +1070,10 @@ def run_window(opts):
             else:
                 width, height = 1600, 1000
             scene.layout_for(width, height)
-            self.store, _ = make_store(scene, cfg, scale, scene.rng, scene.columns * scene.rows)
+            share = None
+            if opts.session is not None and monitor is not None and not opts.windowed:
+                share = (monitor_cells(cfg, display), monitor.get_connector(), opts.session)
+            self.store, _ = make_store(scene, cfg, scale, scene.rng, scene.columns * scene.rows, share)
 
             window = Gtk.ApplicationWindow(application=self, title="Shifting Tiles")
             window.set_decorated(False)
@@ -1164,6 +1292,8 @@ def cmd_render(args):
     index = 0
     viewport = Graphene.Rect().init(0, 0, width, height)
     while index < len(times):
+        if len(store.textures) < store.pool:
+            store.load_sync(store.pool - len(store.textures))  # no loader thread here
         scene.update(t, width, height)
         if t + step / 2 >= times[index]:
             snapshot = Gtk.Snapshot.new()
@@ -1200,7 +1330,7 @@ def cmd_run(args):
             log = open(RUN_LOG, "w")
             os.dup2(log.fileno(), 2)
             sys.stderr = os.fdopen(2, "w", buffering=1)
-            print(f"{NAME} run {time.strftime('%Y-%m-%d %H:%M:%S')} monitor={args.monitor} app_id={args.app_id}", file=sys.stderr)
+            print(f"{NAME} run {time.strftime('%Y-%m-%d %H:%M:%S')} monitor={args.monitor} app_id={args.app_id} session={args.session}", file=sys.stderr)
         except OSError:
             pass
     return run_window(args)
@@ -1287,7 +1417,8 @@ def grid_summary(cfg):
 def cmd_status(_args):
     cfg = load_config()
     colors = resolve_colors(cfg)
-    pictures, source = collect_pictures(cfg)
+    copies = []
+    pictures, source = collect_pictures(cfg, copies)
     resolved = shutil.which("omarchy-launch-screensaver")
     active = bool(resolved) and Path(resolved).resolve() == LAUNCHER.resolve()
     rows = [
@@ -1295,7 +1426,8 @@ def cmd_status(_args):
         ("Override", f"{OVERRIDE_LAUNCHER} -> {LAUNCHER}" if OVERRIDE_LAUNCHER.exists() else "not installed"),
         ("Active in this shell", "yes" if active else "no (new login shells pick it up; the Omarchy shell uses one)"),
         ("Pictures folder", f"{cfg['pictures']}"),
-        ("Pictures", f"{len(pictures)}" + (" from the theme's backgrounds (folder has none)" if source == "theme" else "")),
+        ("Pictures", f"{len(pictures)}" + (" from the theme's backgrounds (folder has none)" if source == "theme" else "")
+                     + (f"  (and {len(copies)} identical cop{'y' if len(copies) == 1 else 'ies'}, left out)" if copies else "")),
         ("Grid", grid_summary(cfg)),
         ("Theme", f"{theme_name() or 'unknown'}  background {colors['background']}  accent {colors['accent']}"),
         ("Settings", str(CONFIG_FILE) + ("" if CONFIG_FILE.exists() else " (defaults, file not created yet)")),
@@ -1538,6 +1670,8 @@ def main(argv=None):
     run.add_argument("--windowed", action="store_true", help="a normal window instead of fullscreen, for trying things out")
     run.add_argument("--max-seconds", type=float, default=0, help="exit after this long")
     run.add_argument("--seed", type=int, default=None)
+    run.add_argument("--session", type=int, default=None,
+                     help="a number the launcher gives every monitor's window alike, so they share the pictures out between them")
     run.add_argument("--verbose", action="store_true")
     run.set_defaults(func=cmd_run)
 
