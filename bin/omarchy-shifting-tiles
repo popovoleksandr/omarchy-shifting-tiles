@@ -1,0 +1,1578 @@
+#!/usr/bin/python3
+"""omarchy-shifting-tiles: a Shifting Tiles screensaver for Omarchy.
+
+Pictures from a folder of your choice (or the current theme's backgrounds)
+fill a grid of tiles. One tile at a time pushes in a new picture, the way the
+macOS "Shifting Tiles" screensaver does, with the gaps, accent border and
+colours of the current Omarchy theme, and now and then a tile with your
+Omarchy logo.
+
+Subcommands:
+  run         the screensaver window itself (the launcher starts one per monitor)
+  preview     start the screensaver now, on every monitor
+  pictures    show or set the pictures folder
+  config      open the settings file in your editor
+  status      what is configured and whether the override is active
+  enable, disable, toggle, is-enabled
+  render      draw frames to PNG files without opening a window
+  setup       install into Omarchy (PATH override, menu entries, settings file)
+  unsetup     remove it again (keeps your settings file)
+"""
+
+import argparse
+import fnmatch
+import json
+import os
+import random
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import tomllib
+import warnings
+from pathlib import Path
+
+NAME = "omarchy-shifting-tiles"
+APP_ID = "org.omarchy.screensaver"
+WINDOWED_APP_ID = "org.omarchy.shifting-tiles"
+HOME = Path.home()
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / NAME
+CONFIG_FILE = CONFIG_DIR / "config.toml"
+STATE_DIR = HOME / ".local/state/omarchy"
+TOGGLE_OFF = STATE_DIR / "toggles" / "shifting-tiles-off"
+THEME_DIR = STATE_DIR / "current" / "theme"
+THEME_NAME_FILE = STATE_DIR / "current" / "theme.name"
+OMARCHY_PATH = Path(os.environ.get("OMARCHY_PATH") or "/usr/share/omarchy")
+DATA_DIR = HOME / ".local/share" / NAME
+OVERRIDE_DIR = DATA_DIR / "override"
+OVERRIDE_LAUNCHER = OVERRIDE_DIR / "omarchy-launch-screensaver"
+BIN_DIR = HOME / ".local/bin"
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent
+LAUNCHER = HERE / "omarchy-launch-screensaver"
+CONFIG_TEMPLATE = REPO / "config" / "config.toml"
+BASHRC = HOME / ".bashrc"
+HYPRLAND_LUA = HOME / ".config/hypr/hyprland.lua"
+MENU_FILE = HOME / ".config/omarchy/extensions/omarchy-menu.jsonc"
+HOOK_FILE = HOME / ".config/omarchy/hooks/post-update.d/omarchy-shifting-tiles.hook"
+RUN_LOG = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / NAME / "run.log"
+MARK_START = f">>> {NAME} >>>"
+MARK_END = f"<<< {NAME} <<<"
+
+DEFAULTS = {
+    "pictures": "~/Pictures",
+    "recursive": True,
+    "exclude": ["*screenshot*", "*/Screenshots/*", "*/.*"],
+    "fallback_to_theme": True,
+    "all_themes": False,
+    "pool": 24,
+    "grid": {"columns": 0, "rows": 0, "tile_size": 320, "wide_from": 1.2, "gap": 10, "margin": 10, "border": 2, "rounding": 0},
+    "motion": {"interval": 1.2, "duration": 0.9, "transition": "push", "drift": True, "zoom": 1.15},
+    "branding": {"enabled": True, "every": 8, "file": "~/.config/omarchy/branding/screensaver.txt"},
+    "colors": {"background": "", "accent": "", "logo_text": "", "logo_background": ""},
+    "exit": {"keyboard": True, "mouse": True, "mouse_threshold": 24},
+}
+
+BRANDING_KEY = "<omarchy-branding>"
+
+
+# --------------------------------------------------------------------------- settings
+
+def expand(value):
+    return Path(os.path.expanduser(os.path.expandvars(str(value)))) if value else None
+
+
+def deep_merge(base, over):
+    for key, value in over.items():
+        if isinstance(value, dict) and isinstance(base.get(key), dict):
+            deep_merge(base[key], value)
+        else:
+            base[key] = value
+    return base
+
+
+def load_config():
+    cfg = json.loads(json.dumps(DEFAULTS))
+    if CONFIG_FILE.is_file():
+        try:
+            deep_merge(cfg, tomllib.loads(CONFIG_FILE.read_text()))
+        except (OSError, tomllib.TOMLDecodeError) as error:
+            print(f"{NAME}: ignoring {CONFIG_FILE}: {error}", file=sys.stderr)
+    return cfg
+
+
+def ensure_config_file():
+    if CONFIG_FILE.is_file():
+        return False
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    if CONFIG_TEMPLATE.is_file():
+        shutil.copy(CONFIG_TEMPLATE, CONFIG_FILE)
+    else:
+        CONFIG_FILE.write_text('pictures = "~/Pictures"\n')
+    return True
+
+
+def set_config_string(key, value):
+    """Rewrite one top-level `key = "..."` line, keeping comments and the rest."""
+    ensure_config_file()
+    text = CONFIG_FILE.read_text()
+    line = f"{key} = {json.dumps(str(value), ensure_ascii=False)}"
+    pattern = re.compile(rf"^[ \t]*{re.escape(key)}[ \t]*=.*$", re.M)
+    # Only the top-level table counts: stop at the first [section] header.
+    head, sep, tail = text.partition("\n[")
+    if pattern.search(head):
+        head = pattern.sub(line, head, count=1)
+    else:
+        head = line + "\n" + head
+    CONFIG_FILE.write_text(head + sep + tail)
+
+
+# --------------------------------------------------------------------------- theme
+
+def theme_name():
+    try:
+        return THEME_NAME_FILE.read_text().strip()
+    except OSError:
+        return ""
+
+
+def theme_colors():
+    colors = {
+        "background": "#1a1b26",
+        "lighter_background": "#24283b",
+        "accent": "#7aa2f7",
+        "foreground": "#a9b1d6",
+    }
+    try:
+        data = tomllib.loads((THEME_DIR / "colors.toml").read_text())
+    except (OSError, tomllib.TOMLDecodeError):
+        data = {}
+    for key, value in data.items():
+        if isinstance(value, str):
+            colors[key] = value
+    return colors
+
+
+def resolve_colors(cfg):
+    theme = theme_colors()
+    chosen = cfg["colors"]
+    return {
+        "background": chosen["background"] or theme["background"],
+        "accent": chosen["accent"] or theme["accent"],
+        "logo_text": chosen["logo_text"] or theme["accent"],
+        "logo_background": chosen["logo_background"] or theme["lighter_background"],
+    }
+
+
+def branding_text(cfg):
+    path = expand(cfg["branding"]["file"])
+    if not cfg["branding"]["enabled"] or not path:
+        return ""
+    for candidate in (path, OMARCHY_PATH / "logo.txt"):
+        try:
+            text = candidate.read_text().rstrip("\n")
+        except OSError:
+            continue
+        if text.strip():
+            return text
+    return ""
+
+
+# --------------------------------------------------------------------------- pictures
+
+def picture_extensions():
+    try:
+        import gi
+        gi.require_version("GdkPixbuf", "2.0")
+        from gi.repository import GdkPixbuf
+        return {ext.lower() for fmt in GdkPixbuf.Pixbuf.get_formats() for ext in fmt.get_extensions()}
+    except (ImportError, ValueError):
+        return {"jpg", "jpeg", "png", "webp", "avif", "jxl", "bmp", "tif", "tiff"}
+
+
+def theme_backgrounds(all_themes=False):
+    """The current theme's backgrounds (or every theme's), minus the logo wallpapers."""
+    if all_themes:
+        dirs = [*OMARCHY_PATH.glob("themes/*/backgrounds"),
+                *(HOME / ".config/omarchy/themes").glob("*/backgrounds"),
+                *(HOME / ".config/omarchy/backgrounds").glob("*")]
+    else:
+        dirs = [THEME_DIR / "backgrounds"]
+        name = theme_name()
+        if name:
+            dirs.append(HOME / ".config/omarchy/backgrounds" / name)
+    exts = picture_extensions()
+    found = set()
+    for folder in dirs:
+        if folder.is_dir():
+            found.update(p.resolve() for p in folder.iterdir()
+                         if p.is_file() and p.suffix.lower().lstrip(".") in exts and "omarchy" not in p.name.lower())
+    return sorted(found)
+
+
+def collect_pictures(cfg):
+    """Pictures from the configured folder; the theme's backgrounds when it has none."""
+    folder = expand(cfg["pictures"])
+    exts = picture_extensions()
+    patterns = [str(p).lower() for p in cfg.get("exclude") or []]
+    found = []
+    if folder and folder.is_dir():
+        walker = folder.rglob("*") if cfg.get("recursive", True) else folder.glob("*")
+        for path in walker:
+            if not path.is_file() or path.suffix.lower().lstrip(".") not in exts:
+                continue
+            lowered = str(path).lower()
+            if any(fnmatch.fnmatch(lowered, pattern) for pattern in patterns):
+                continue
+            found.append(path)
+    source = "folder"
+    if not found and cfg.get("fallback_to_theme", True):
+        found = theme_backgrounds(bool(cfg.get("all_themes", False)))
+        source = "theme"
+    return sorted(found), source
+
+
+# --------------------------------------------------------------------------- rendering
+
+def gtk_modules():
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Gsk", "4.0")
+    gi.require_version("GdkPixbuf", "2.0")
+    gi.require_version("Graphene", "1.0")
+    gi.require_version("Pango", "1.0")
+    gi.require_version("PangoCairo", "1.0")
+    from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Graphene, Gsk, Gtk, Pango, PangoCairo
+    return Gdk, GdkPixbuf, Gio, GLib, Graphene, Gsk, Gtk, Pango, PangoCairo
+
+
+def clamp(value, low=0.0, high=1.0):
+    return low if value < low else high if value > high else value
+
+
+def lerp(a, b, t):
+    return a + (b - a) * t
+
+
+def ease_in_out(p):
+    """Quintic ease: slow start, quick middle, soft landing."""
+    return 16 * p ** 5 if p < 0.5 else 1 - ((-2 * p + 2) ** 5) / 2
+
+
+def smoothstep(p):
+    return p * p * (3 - 2 * p)
+
+
+def rgba(text, alpha=None):
+    Gdk = gtk_modules()[0]
+    color = Gdk.RGBA()
+    if not color.parse(text):
+        color.parse("#000000")
+    if alpha is not None:
+        color.alpha = alpha
+    return color
+
+
+def decode_picture(path, target_w, target_h=None):
+    """Decode a picture scaled down to cover target_w x target_h pixels.
+
+    target_w may instead be a function (width, height) -> (target_w, target_h),
+    so wide pictures can be decoded for two cells and tall ones for one."""
+    _, GdkPixbuf, _, GLib, *_ = gtk_modules()
+    try:
+        fmt, width, height = GdkPixbuf.Pixbuf.get_file_info(str(path))
+    except Exception:
+        return None
+    if fmt is None or width <= 0 or height <= 0:
+        return None
+    if callable(target_w):
+        target_w, target_h = target_w(width, height)
+    scale = min(1.0, max(target_w / width, target_h / height))
+    try:
+        pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(
+            str(path), max(1, round(width * scale)), max(1, round(height * scale)), True)
+    except GLib.Error:
+        return None
+    if pixbuf is None:
+        return None
+    return pixbuf.apply_embedded_orientation() or pixbuf
+
+
+def texture_from_pixbuf(pixbuf):
+    Gdk = gtk_modules()[0]
+    fmt = Gdk.MemoryFormat.R8G8B8A8 if pixbuf.get_has_alpha() else Gdk.MemoryFormat.R8G8B8
+    return Gdk.MemoryTexture.new(pixbuf.get_width(), pixbuf.get_height(), fmt,
+                                 pixbuf.read_pixel_bytes(), pixbuf.get_rowstride())
+
+
+class ImageStore:
+    """Keeps a bounded pool of decoded pictures, refilled from a shuffled list."""
+
+    def __init__(self, paths, target, pool, rng, initial_burst=16):
+        self.paths = list(paths)
+        rng.shuffle(self.paths)
+        self.target = target
+        self.pool = max(1, min(pool, len(self.paths))) if self.paths else 0
+        self.textures = {}
+        self.position = 0
+        self.pending = 0
+        self.failed = set()
+        self.initial_burst = initial_burst
+        self.lock = threading.Lock()
+        self.wake = threading.Event()
+        self.stopped = False
+        self.thread = None
+
+    def ready_paths(self):
+        return list(self.textures)
+
+    def _next_path(self):
+        with self.lock:
+            for _ in range(len(self.paths)):
+                path = self.paths[self.position % len(self.paths)]
+                self.position += 1
+                if path not in self.textures and path not in self.failed:
+                    return path
+        return None
+
+    def _wants_more(self):
+        with self.lock:
+            return len(self.textures) + self.pending < self.pool
+
+    def start(self):
+        if not self.paths:
+            return
+        self.thread = threading.Thread(target=self._run, name="pictures", daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        GLib = gtk_modules()[3]
+        loaded = 0
+        while not self.stopped:
+            if not self._wants_more():
+                self.wake.wait(timeout=1.0)
+                self.wake.clear()
+                continue
+            path = self._next_path()
+            if path is None:
+                self.wake.wait(timeout=1.0)
+                self.wake.clear()
+                continue
+            with self.lock:
+                self.pending += 1
+            pixbuf = decode_picture(path, self.target)
+            GLib.idle_add(self._add, path, pixbuf)
+            loaded += 1
+            if loaded > self.initial_burst:
+                time.sleep(0.15)  # spread the CPU load once the first tiles are up
+
+    def _add(self, path, pixbuf):
+        with self.lock:
+            self.pending -= 1
+        if self.stopped:
+            return False
+        self._register(path, pixbuf)
+        return False
+
+    def _register(self, path, pixbuf):
+        if pixbuf is None:
+            self.failed.add(path)
+            print(f"{NAME}: could not decode {path}", file=sys.stderr)
+            return
+        self.textures[path] = texture_from_pixbuf(pixbuf)
+
+    def load_sync(self, count):
+        """Decode `count` pictures in the calling thread (used by `render`)."""
+        for _ in range(count):
+            path = self._next_path()
+            if path is None:
+                break
+            self._register(path, decode_picture(path, self.target))
+
+    def rotate(self, keep):
+        """Drop one picture nobody shows so the loader fetches a fresh one."""
+        if len(self.paths) - len(self.failed) <= self.pool:
+            return
+        with self.lock:
+            for path in list(self.textures):
+                if path not in keep:
+                    del self.textures[path]
+                    break
+        self.wake.set()
+
+    def stop(self):
+        self.stopped = True
+        self.wake.set()
+
+
+class Drift:
+    """A slow pan and zoom across a picture, back and forth."""
+
+    def __init__(self, rng, zoom_max, start, enabled=True):
+        self.start = start
+        self.period = rng.uniform(24.0, 42.0)
+        if enabled:
+            self.p0 = (rng.random(), rng.random())
+            self.p1 = (rng.random(), rng.random())
+            zooms = [rng.uniform(1.0, zoom_max), rng.uniform(1.0, zoom_max)]
+            self.z0, self.z1 = zooms
+        else:
+            self.p0 = self.p1 = (0.5, 0.5)
+            self.z0 = self.z1 = 1.0
+
+    def at(self, now):
+        u = ((now - self.start) / self.period) % 2.0
+        if u > 1.0:
+            u = 2.0 - u
+        s = smoothstep(u)
+        return lerp(self.p0[0], self.p1[0], s), lerp(self.p0[1], self.p1[1], s), lerp(self.z0, self.z1, s)
+
+
+class Content:
+    __slots__ = ("texture", "path", "branding", "wide")
+
+    def __init__(self, texture=None, path=None, branding=False, wide=False):
+        self.texture = texture
+        self.path = path
+        self.branding = branding
+        self.wide = wide
+
+
+class Tile:
+    """One picture on screen, covering `span` cells (1 or 2) of a row."""
+
+    def __init__(self, col, row, span, rect):
+        self.col = col
+        self.row = row
+        self.span = span
+        self.rect = rect
+        self.current = None
+        self.drift = None
+        self.previous = []  # (content, rect, drift) layers still sliding out
+        self.started = -1e9
+        self.duration = 0.0
+        self.direction = (1, 0)
+        self.kind = "push"
+        self.changed_at = -1e9
+
+    def transitioning(self, now):
+        return self.current is not None and now - self.started < self.duration
+
+    def layer(self):
+        return (self.current, self.rect, self.drift)
+
+    def show(self, content, now, kind, direction, duration, drift, previous=None):
+        if previous is None:
+            previous = [self.layer()] if self.current is not None else []
+        self.previous = previous
+        self.current = content
+        self.drift = drift
+        self.started = now
+        self.duration = duration
+        self.kind = kind
+        self.direction = direction
+        self.changed_at = now
+
+
+class Scene:
+    """The grid of cells, the tiles on it, what each shows, and how it is drawn."""
+
+    DIRECTIONS = ((1, 0), (-1, 0), (0, 1), (0, -1))
+
+    def __init__(self, cfg, colors, logo_text, seed=None):
+        self.cfg = cfg
+        self.rng = random.Random(seed)
+        self.colors = colors
+        self.background = rgba(colors["background"])
+        self.accent = rgba(colors["accent"])
+        self.logo_text_color = rgba(colors["logo_text"])
+        self.logo_background = rgba(colors["logo_background"])
+        self.logo_text = logo_text
+        self.wide_from = max(1.0, float(cfg["grid"].get("wide_from") or 1.2))
+        self.store = None
+        self.tiles = []
+        self.cells = {}
+        self.columns = self.rows = 0
+        self.cell = (1.0, 1.0)
+        self.margin = self.gap = 0.0
+        self.size = (0, 0)
+        self.now = 0.0
+        self.next_fill = 0.0
+        self.next_shift = None
+        self.shift_count = 0
+        self._layouts = {}
+        self._pango_context = None
+
+    # ----- layout
+
+    @staticmethod
+    def grid_dimension(cfg, width, height):
+        """(columns, rows) for a screen of width x height logical pixels."""
+        grid = cfg["grid"]
+        margin = float(grid["margin"])
+        gap = float(grid["gap"])
+        inner_w = max(1.0, width - 2 * margin)
+        inner_h = max(1.0, height - 2 * margin)
+        columns = int(grid["columns"]) or max(1, round(inner_w / max(40.0, float(grid["tile_size"]))))
+        cell_w = (inner_w - (columns - 1) * gap) / columns
+        rows = int(grid["rows"]) or max(1, round(inner_h / max(1.0, cell_w)))
+        return columns, rows
+
+    def layout_for(self, width, height):
+        grid = self.cfg["grid"]
+        self.margin = float(grid["margin"])
+        self.gap = float(grid["gap"])
+        self.columns, self.rows = self.grid_dimension(self.cfg, width, height)
+        inner_w = max(1.0, width - 2 * self.margin)
+        inner_h = max(1.0, height - 2 * self.margin)
+        self.cell = ((inner_w - (self.columns - 1) * self.gap) / self.columns,
+                     (inner_h - (self.rows - 1) * self.gap) / self.rows)
+        self.tiles = []
+        self.cells = {}
+        self.size = (width, height)
+        self.next_fill = 0.0
+        self.next_shift = None
+        self._layouts.clear()
+
+    def cell_rect(self, col, row, span=1):
+        cw, ch = self.cell
+        x0 = self.margin + round(col * (cw + self.gap))
+        x1 = self.margin + round((col + span) * (cw + self.gap) - self.gap)
+        y0 = self.margin + round(row * (ch + self.gap))
+        y1 = self.margin + round((row + 1) * (ch + self.gap) - self.gap)
+        return (x0, y0, max(1, x1 - x0), max(1, y1 - y0))
+
+    def texture_target(self, scale):
+        """A function giving the pixel size a picture must cover, by its own size."""
+        zoom = max(1.0, float(self.cfg["motion"]["zoom"])) * 1.1 * scale
+        cw, ch = self.cell
+        single = (int(cw * zoom) + 1, int(ch * zoom) + 1)
+        double = (int((2 * cw + self.gap) * zoom) + 1, single[1])
+        wide_from = self.wide_from
+        two_cells = self.columns > 1
+
+        def target(width, height):
+            return double if two_cells and width / max(1, height) >= wide_from else single
+        return target
+
+    def free_cells(self):
+        return [(row, col) for row in range(self.rows) for col in range(self.columns) if (row, col) not in self.cells]
+
+    def add_tile(self, col, row, span):
+        tile = Tile(col, row, span, self.cell_rect(col, row, span))
+        for offset in range(span):
+            self.cells[(row, col + offset)] = tile
+        self.tiles.append(tile)
+        return tile
+
+    def remove_tile(self, tile):
+        for offset in range(tile.span):
+            self.cells.pop((tile.row, tile.col + offset), None)
+        self.tiles.remove(tile)
+
+    # ----- choosing what to show
+
+    def is_wide(self, texture):
+        return texture.get_width() / max(1, texture.get_height()) >= self.wide_from
+
+    def shown_paths(self):
+        return {tile.current.path for tile in self.tiles if tile.current is not None}
+
+    def pick_content(self, avoid, prefer=None):
+        """A random ready picture; prefer "wide" or "tall" ones when asked and possible."""
+        ready = self.store.ready_paths() if self.store else []
+        if not ready:
+            return None
+        textures = self.store.textures
+
+        def fits(path, pref):
+            texture = textures.get(path)
+            if texture is None:
+                return False
+            if pref is None:
+                return True
+            return self.is_wide(texture) if pref == "wide" else not self.is_wide(texture)
+
+        for exclusions, pref in ((avoid, prefer), (avoid, None), (set(), prefer), (set(), None)):
+            choices = [path for path in ready if path not in exclusions and fits(path, pref)]
+            if choices:
+                path = self.rng.choice(choices)
+                texture = textures.get(path)
+                if texture is not None:
+                    return Content(texture, path, False, self.is_wide(texture))
+        return None
+
+    def logo_content(self):
+        return Content(None, BRANDING_KEY, True, True)
+
+    def wants_two_cells(self, content):
+        return content.wide and self.columns > 1
+
+    def new_drift(self, now):
+        motion = self.cfg["motion"]
+        return Drift(self.rng, max(1.0, float(motion["zoom"])), now, bool(motion["drift"]))
+
+    def transition_kind(self):
+        kind = str(self.cfg["motion"]["transition"]).lower()
+        if kind == "mixed":
+            return "push" if self.rng.random() < 0.7 else "fade"
+        return "fade" if kind == "fade" else "push"
+
+    def rotate_store(self):
+        if self.store is None:
+            return
+        keep = self.shown_paths()
+        for tile in self.tiles:
+            keep.update(layer[0].path for layer in tile.previous)
+        self.store.rotate(keep)
+
+    def update(self, now, width, height):
+        self.now = now
+        if (width, height) != self.size and width > 0 and height > 0:
+            self.layout_for(width, height)
+        if not self.columns:
+            return
+        for tile in self.tiles:
+            if tile.previous and not tile.transitioning(now):
+                tile.previous = []
+        motion = self.cfg["motion"]
+        duration = max(0.05, float(motion["duration"]))
+        interval = max(0.1, float(motion["interval"]))
+
+        free = self.free_cells()
+        if free:
+            if now < self.next_fill:
+                return
+            if self.store is None or not self.store.paths:
+                # Nothing to show at all: put the logo in the middle and stop.
+                if self.logo_text and not self.tiles:
+                    row = self.rows // 2
+                    span = 2 if self.columns > 1 else 1
+                    col = max(0, (self.columns - span) // 2)
+                    self.add_tile(col, row, span).show(self.logo_content(), now, "fade", (0, 1), duration, self.new_drift(now), [])
+                return
+            self.fill_one(now, free, duration)
+            self.next_fill = now + 0.09
+            return
+
+        if self.next_shift is None:
+            self.next_shift = now + interval
+        if now >= self.next_shift:
+            self.shift(now, duration)
+            self.next_shift = now + interval * self.rng.uniform(0.7, 1.3)
+
+    def fill_one(self, now, free, duration):
+        row, col = self.rng.choice(free)
+        avoid = self.shown_paths()
+        content = self.pick_content(avoid)
+        if content is None:
+            return
+        span = 1
+        if self.wants_two_cells(content):
+            free_set = set(free)
+            pairs = [(r, c) for (r, c) in free if (r, c + 1) in free_set]
+            # Pairs starting on even columns tile a row without stranding a
+            # single cell between two wide tiles.
+            aligned = [(r, c) for (r, c) in pairs if c % 2 == 0]
+            pairs = aligned or pairs
+            here = [(r, c) for (r, c) in pairs if r == row and c in (col, col - 1)]
+            if here:
+                row, col = self.rng.choice(here)
+                span = 2
+            elif pairs:
+                # Somewhere else still has room for two cells; leave this single
+                # cell to a tall picture later.
+                row, col = self.rng.choice(pairs)
+                span = 2
+            else:
+                tall = self.pick_content(avoid, "tall")
+                if tall is not None and not tall.wide:
+                    content = tall
+        tile = self.add_tile(col, row, span)
+        tile.show(content, now, "push", self.rng.choice(self.DIRECTIONS), duration, self.new_drift(now), [])
+
+    def shift(self, now, duration):
+        min_age = duration + 2.0
+        candidates = [t for t in self.tiles if not t.transitioning(now) and now - t.changed_at > min_age]
+        if not candidates:
+            return
+        candidates.sort(key=lambda tile: tile.changed_at)
+        oldest = candidates[:max(1, len(candidates) // 2)]
+        self.shift_count += 1
+
+        branding = self.cfg["branding"]
+        every = int(branding.get("every") or 0)
+        logo_on_screen = any(t.current is not None and t.current.branding for t in self.tiles)
+        logo_due = bool(self.logo_text) and every > 0 and self.shift_count % every == 0 and not logo_on_screen
+        if logo_due and self.columns > 1:
+            # The logo is wide: take a wide tile, or one that can widen.
+            roomy = [t for t in oldest if t.span == 2 or self.mergeable_neighbour(t, now, min_age) is not None]
+            tile = self.rng.choice(roomy or oldest)
+        else:
+            tile = self.rng.choice(oldest)
+
+        avoid = self.shown_paths()
+        if tile.current is not None:
+            avoid.add(tile.current.path)
+        if logo_due:
+            content = self.logo_content()
+        else:
+            # Mostly keep the tile's shape, so the layout settles rather than churns.
+            prefer = ("wide" if tile.span == 2 else "tall") if self.rng.random() < 0.6 else None
+            content = self.pick_content(avoid, prefer)
+        if content is None:
+            return
+
+        kind = self.transition_kind()
+        direction = self.rng.choice(self.DIRECTIONS)
+        if tile.span == 2 and not self.wants_two_cells(content):
+            self.split(tile, content, now, kind, direction, duration)
+        elif tile.span == 1 and self.wants_two_cells(content):
+            neighbour = self.mergeable_neighbour(tile, now, min_age)
+            if neighbour is not None:
+                self.merge(tile, neighbour, content, now, kind, direction, duration)
+            else:
+                # No room to widen: a tall picture if there is one, else crop this one.
+                tall = self.pick_content(avoid, "tall")
+                if tall is not None and not tall.wide and not content.branding:
+                    content = tall
+                tile.show(content, now, kind, direction, duration, self.new_drift(now))
+        else:
+            tile.show(content, now, kind, direction, duration, self.new_drift(now))
+        self.rotate_store()
+
+    def mergeable_neighbour(self, tile, now, min_age):
+        options = []
+        for col in (tile.col + 1, tile.col - 1):
+            other = self.cells.get((tile.row, col))
+            if (other is not None and other is not tile and other.span == 1
+                    and not other.transitioning(now) and now - other.changed_at > min_age / 2
+                    and not (other.current is not None and other.current.branding)):
+                options.append(other)
+        return self.rng.choice(options) if options else None
+
+    def merge(self, a, b, content, now, kind, direction, duration):
+        """Two single tiles slide out together as one wide picture slides in."""
+        previous = [a.layer(), b.layer()]
+        col, row = min(a.col, b.col), a.row
+        self.remove_tile(a)
+        self.remove_tile(b)
+        self.add_tile(col, row, 2).show(content, now, kind, direction, duration, self.new_drift(now), previous)
+
+    def split(self, tile, content, now, kind, direction, duration):
+        """A wide tile slides out as two single pictures slide in."""
+        avoid = self.shown_paths()
+        avoid.add(content.path)
+        second = self.pick_content(avoid, "tall")
+        if second is None:
+            tile.show(content, now, kind, direction, duration, self.new_drift(now))
+            return
+        previous = [tile.layer()]
+        col, row = tile.col, tile.row
+        self.remove_tile(tile)
+        first, other = (content, second) if self.rng.random() < 0.5 else (second, content)
+        self.add_tile(col, row, 1).show(first, now, kind, direction, duration, self.new_drift(now), list(previous))
+        self.add_tile(col + 1, row, 1).show(other, now, kind, direction, duration, self.new_drift(now), list(previous))
+
+    # ----- drawing
+
+    def pango_context(self):
+        if self._pango_context is None:
+            PangoCairo = gtk_modules()[8]
+            self._pango_context = PangoCairo.FontMap.get_default().create_context()
+        return self._pango_context
+
+    def logo_layout(self, width, height):
+        """A Pango layout of the logo, sized to fit 84% of a tile."""
+        key = (round(width), round(height))
+        layout = self._layouts.get(key)
+        if layout is not None:
+            return layout
+        Pango = gtk_modules()[7]
+        layout = Pango.Layout.new(self.pango_context())
+        layout.set_text(self.logo_text, -1)
+        layout.set_font_description(Pango.FontDescription.from_string("monospace 20px"))
+        base_w, base_h = layout.get_pixel_size()
+        scale = min(width * 0.84 / max(1, base_w), height * 0.84 / max(1, base_h))
+        size = max(4.0, 20.0 * scale)
+        layout.set_font_description(Pango.FontDescription.from_string(f"monospace {size:.2f}px"))
+        self._layouts[key] = layout
+        return layout
+
+    def draw_content(self, snapshot, content, rect, offset, drift, now):
+        _, _, _, _, Graphene, Gsk, *_ = gtk_modules()
+        x, y, w, h = rect
+        x += offset[0]
+        y += offset[1]
+        if content.branding or content.texture is None:
+            snapshot.append_color(self.logo_background, Graphene.Rect().init(x, y, w, h))
+            if self.logo_text:
+                layout = self.logo_layout(w, h)
+                lw, lh = layout.get_pixel_size()
+                snapshot.save()
+                snapshot.translate(Graphene.Point().init(x + (w - lw) / 2, y + (h - lh) / 2))
+                snapshot.append_layout(layout, self.logo_text_color)
+                snapshot.restore()
+            return
+        texture = content.texture
+        tw, th = texture.get_width(), texture.get_height()
+        pan_x, pan_y, zoom = drift.at(now) if drift is not None else (0.5, 0.5, 1.0)
+        scale = max(w / tw, h / th) * zoom
+        dw, dh = tw * scale, th * scale
+        dx = x - (dw - w) * pan_x
+        dy = y - (dh - h) * pan_y
+        snapshot.append_scaled_texture(texture, Gsk.ScalingFilter.TRILINEAR, Graphene.Rect().init(dx, dy, dw, dh))
+
+    def draw(self, snapshot, width, height, now):
+        _, _, _, _, Graphene, Gsk, *_ = gtk_modules()
+        grid = self.cfg["grid"]
+        border = float(grid["border"])
+        rounding = float(grid["rounding"])
+        snapshot.append_color(self.background, Graphene.Rect().init(0, 0, width, height))
+        for tile in self.tiles:
+            if tile.current is None:
+                continue
+            x, y, w, h = tile.rect
+            age = now - tile.started
+            progress = clamp(age / tile.duration) if tile.duration > 0 else 1.0
+            eased = ease_in_out(progress)
+            dx, dy = tile.direction
+            bounds = Graphene.Rect().init(x, y, w, h)
+            if rounding > 0:
+                # Keep the GskRoundedRect alive in a local: it has no GType, so the
+                # wrapper init_from_rect returns would otherwise point at freed memory.
+                clip = Gsk.RoundedRect()
+                clip.init_from_rect(bounds, rounding)
+                snapshot.push_rounded_clip(clip)
+            else:
+                snapshot.push_clip(bounds)
+            if progress < 1.0:
+                out = (-eased * w * dx, -eased * h * dy) if tile.kind == "push" else (0, 0)
+                for content, rect, drift in tile.previous:
+                    self.draw_content(snapshot, content, rect, out, drift, now)
+                if tile.kind == "push":
+                    self.draw_content(snapshot, tile.current, tile.rect, ((1 - eased) * w * dx, (1 - eased) * h * dy), tile.drift, now)
+                else:
+                    snapshot.push_opacity(eased)
+                    self.draw_content(snapshot, tile.current, tile.rect, (0, 0), tile.drift, now)
+                    snapshot.pop()
+            else:
+                self.draw_content(snapshot, tile.current, tile.rect, (0, 0), tile.drift, now)
+            snapshot.pop()
+
+            if border > 0:
+                if age < tile.duration:
+                    alpha = clamp(age / 0.2)
+                else:
+                    alpha = 1.0 - clamp((age - tile.duration) / 0.7)
+                if alpha > 0:
+                    outline = Graphene.Rect().init(x - border, y - border, w + 2 * border, h + 2 * border)
+                    rounded = Gsk.RoundedRect()
+                    rounded.init_from_rect(outline, rounding + border if rounding > 0 else 0)
+                    color = rgba(self.colors["accent"], alpha)
+                    snapshot.append_border(rounded, [border] * 4, [color] * 4)
+
+
+# --------------------------------------------------------------------------- the window
+
+def build_scene(cfg, seed=None):
+    colors = resolve_colors(cfg)
+    return Scene(cfg, colors, branding_text(cfg), seed)
+
+
+def make_store(scene, cfg, scale, rng, tile_count):
+    paths, source = collect_pictures(cfg)
+    if not paths:
+        print(f"{NAME}: no pictures found in {expand(cfg['pictures'])} or the theme", file=sys.stderr)
+    # At least enough pictures for every cell, so nothing repeats on screen needlessly.
+    pool = max(int(cfg.get("pool") or 24), tile_count + 8)
+    store = ImageStore(paths, scene.texture_target(scale), pool, rng, initial_burst=tile_count + 4)
+    scene.store = store
+    return store, source
+
+
+def run_window(opts):
+    Gdk, _, Gio, GLib, _, _, Gtk, *_ = gtk_modules()
+    warnings.filterwarnings("ignore", message=".*unix_signal_add.*")
+    GLib.set_prgname(opts.app_id)
+    cfg = load_config()
+    scene = build_scene(cfg, opts.seed)
+
+    class SaverWidget(Gtk.Widget):
+        def __init__(self):
+            super().__init__()
+            self.set_hexpand(True)
+            self.set_vexpand(True)
+            self.add_tick_callback(self._tick)
+
+        def _tick(self, _widget, clock):
+            scene.update(clock.get_frame_time() / 1e6, self.get_width(), self.get_height())
+            self.queue_draw()
+            return GLib.SOURCE_CONTINUE
+
+        def do_snapshot(self, snapshot):
+            scene.draw(snapshot, self.get_width(), self.get_height(), scene.now)
+
+    class SaverApp(Gtk.Application):
+        def __init__(self):
+            super().__init__(application_id=opts.app_id, flags=Gio.ApplicationFlags.NON_UNIQUE)
+            self.store = None
+            self.done = False
+            self.seen_focus = False
+            self.lost_focus_timer = 0
+            self.socket = None
+            self.buffer = b""
+            self.pointer_origin = None
+            self.pointer_events = 0
+            self.cursor_hidden = False
+
+        def do_activate(self):
+            display = Gdk.Display.get_default()
+            monitor = self.find_monitor(display, opts.monitor)
+            if monitor is None and display.get_monitors().get_n_items() > 0:
+                monitor = display.get_monitors().get_item(0)
+            scale = monitor.get_scale() if monitor is not None else 1.0
+            if opts.windowed:
+                width, height = 960, 600
+            elif monitor is not None:
+                geometry = monitor.get_geometry()
+                width, height = geometry.width, geometry.height
+            else:
+                width, height = 1600, 1000
+            scene.layout_for(width, height)
+            self.store, _ = make_store(scene, cfg, scale, scene.rng, scene.columns * scene.rows)
+
+            window = Gtk.ApplicationWindow(application=self, title="Shifting Tiles")
+            window.set_decorated(False)
+            window.set_default_size(width, height)
+            widget = SaverWidget()
+            window.set_child(widget)
+            window.set_cursor(Gdk.Cursor.new_from_name("none", None))
+            self.install_controllers(window, widget)
+            if not opts.windowed:
+                if monitor is not None:
+                    window.fullscreen_on_monitor(monitor)
+                else:
+                    window.fullscreen()
+            # Listen for Hyprland's focus events before the window maps, so the
+            # activewindow event for this very window cannot slip past.
+            if not opts.windowed:
+                self.watch_focus()
+            window.present()
+
+            for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                GLib.unix_signal_add(GLib.PRIORITY_HIGH, signum, self.on_signal, signum)
+            if opts.max_seconds > 0:
+                GLib.timeout_add(int(opts.max_seconds * 1000), lambda: self.finish("time is up") or False)
+            self.store.start()
+
+        @staticmethod
+        def find_monitor(display, name):
+            monitors = display.get_monitors()
+            for index in range(monitors.get_n_items()):
+                monitor = monitors.get_item(index)
+                if name and monitor.get_connector() == name:
+                    return monitor
+            return None
+
+        def install_controllers(self, window, widget):
+            exit_cfg = cfg["exit"]
+            if exit_cfg.get("keyboard", True):
+                keys = Gtk.EventControllerKey()
+                keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+                keys.connect("key-pressed", lambda *_: self.finish("key pressed") or True)
+                window.add_controller(keys)
+            if exit_cfg.get("mouse", True):
+                threshold = float(exit_cfg.get("mouse_threshold") or 0)
+                motion = Gtk.EventControllerMotion()
+                motion.connect("enter", lambda _c, x, y: self.on_pointer("enter", x, y))
+                motion.connect("motion", lambda _c, x, y: self.on_motion(x, y, threshold))
+                widget.add_controller(motion)
+                click = Gtk.GestureClick()
+                click.set_button(0)
+                click.connect("pressed", lambda *_: self.finish("button pressed"))
+                widget.add_controller(click)
+                scroll = Gtk.EventControllerScroll(flags=Gtk.EventControllerScrollFlags.BOTH_AXES)
+                scroll.connect("scroll", lambda *_: self.finish("scrolled") or True)
+                widget.add_controller(scroll)
+
+        def on_pointer(self, what, x, y):
+            # The first few pointer events go to the log, to tell "no events arrive"
+            # from "events arrive but the threshold was not met".
+            self.pointer_events += 1
+            if self.pointer_events <= 4:
+                print(f"{NAME}: pointer {what} at {x:.0f},{y:.0f}", file=sys.stderr)
+
+        def on_motion(self, x, y, threshold):
+            self.on_pointer("motion", x, y)
+            if self.pointer_origin is None:
+                self.pointer_origin = (x, y)
+                return
+            ox, oy = self.pointer_origin
+            if abs(x - ox) + abs(y - oy) > threshold:
+                self.finish("pointer moved")
+
+        @staticmethod
+        def set_cursor_hidden(hidden):
+            """Hide the pointer everywhere while the screensaver is up, as Omarchy's own does."""
+            flag = "true" if hidden else "false"
+            for command in (["hyprctl", "eval", f"hl.config({{ cursor = {{ invisible = {flag} }} }})"],
+                            ["hyprctl", "keyword", "cursor:invisible", flag]):
+                try:
+                    if subprocess.run(command, capture_output=True, text=True, timeout=2).returncode == 0:
+                        return
+                except (OSError, subprocess.TimeoutExpired):
+                    continue
+
+        def on_signal(self, signum):
+            self.finish(f"signal {signum}")
+            return GLib.SOURCE_REMOVE
+
+        # Like Omarchy's own screensaver: go away once some other window, or the
+        # lock screen, has the focus.
+        def watch_focus(self):
+            runtime = os.environ.get("XDG_RUNTIME_DIR")
+            signature = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+            if runtime and signature:
+                path = f"{runtime}/hypr/{signature}/.socket2.sock"
+                try:
+                    self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    self.socket.connect(path)
+                    self.socket.setblocking(False)
+                    GLib.io_add_watch(self.socket, GLib.PRIORITY_DEFAULT,
+                                      GLib.IOCondition.IN | GLib.IOCondition.HUP, self.on_hyprland_event)
+                    return
+                except OSError:
+                    self.socket = None
+            if shutil.which("hyprctl"):
+                GLib.timeout_add(1000, self.poll_focus)
+
+        def on_hyprland_event(self, _source, condition):
+            if condition & GLib.IOCondition.HUP:
+                return False
+            try:
+                data = self.socket.recv(65536)
+            except BlockingIOError:
+                return True
+            except OSError:
+                return False
+            if not data:
+                return False
+            self.buffer += data
+            *lines, self.buffer = self.buffer.split(b"\n")
+            for line in lines:
+                name, _, payload = line.decode("utf-8", "replace").partition(">>")
+                if name == "activewindow":
+                    self.focus_changed(payload.split(",", 1)[0] == opts.app_id)
+            return True
+
+        def poll_focus(self):
+            try:
+                out = subprocess.run(["hyprctl", "activewindow", "-j"], capture_output=True, text=True, timeout=2).stdout
+                active = json.loads(out or "{}").get("class", "")
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                return True
+            self.focus_changed(active == opts.app_id)
+            return not self.done
+
+        def focus_changed(self, ours):
+            if ours:
+                self.seen_focus = True
+                # Hide the pointer everywhere only once this window has the focus,
+                # which proves it is on screen and will get the input that ends it.
+                # A window parked out of sight (Omarchy 4.5 sends the class to
+                # "special:screensaver silent" unless the launcher names a visible
+                # workspace) would otherwise hide the pointer with no way back.
+                if not self.cursor_hidden and opts.app_id == APP_ID and not opts.windowed:
+                    self.cursor_hidden = True
+                    self.set_cursor_hidden(True)
+                if self.lost_focus_timer:
+                    GLib.source_remove(self.lost_focus_timer)
+                    self.lost_focus_timer = 0
+            elif self.seen_focus and not self.lost_focus_timer:
+                self.lost_focus_timer = GLib.timeout_add(1500, self.focus_still_lost)
+
+        def focus_still_lost(self):
+            self.lost_focus_timer = 0
+            self.finish("focus lost")
+            return False
+
+        def finish(self, reason):
+            if self.done:
+                return
+            self.done = True
+            print(f"{NAME}: exiting ({reason})", file=sys.stderr)
+            if self.store is not None:
+                self.store.stop()
+            if opts.app_id == APP_ID and not opts.windowed:
+                self.set_cursor_hidden(False)
+                self.close_siblings()
+            self.quit()
+
+        @staticmethod
+        def close_siblings():
+            """End the other monitors' screensaver windows, found through Hyprland by class."""
+            try:
+                out = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=2).stdout
+                pids = {int(c["pid"]) for c in json.loads(out or "[]") if c.get("class") == APP_ID and c.get("pid")}
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                pids = set()
+            for pid in pids - {os.getpid()}:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
+
+    app = SaverApp()
+    return app.run(None)
+
+
+# --------------------------------------------------------------------------- offscreen frames
+
+def cmd_render(args):
+    Gdk, _, _, _, Graphene, Gsk, Gtk, *_ = gtk_modules()
+    Gtk.init()
+    cfg = load_config()
+    scene = build_scene(cfg, args.seed)
+    width, height, scale = 1600, 1000, 1.0
+    display = Gdk.Display.get_default()
+    if display is not None and display.get_monitors().get_n_items() > 0:
+        monitor = display.get_monitors().get_item(0)
+        geometry = monitor.get_geometry()
+        width, height, scale = geometry.width, geometry.height, monitor.get_scale()
+    if args.size:
+        width, height = (int(v) for v in args.size.lower().split("x"))
+    if args.scale:
+        scale = float(args.scale)
+    scene.layout_for(width, height)
+    store, source = make_store(scene, cfg, scale, scene.rng, scene.columns * scene.rows)
+    store.load_sync(store.pool)
+    print(f"{len(store.textures)} pictures loaded from the {source}; grid {scene.columns} x {scene.rows} at {width}x{height}")
+
+    out = Path(args.out).expanduser()
+    out.mkdir(parents=True, exist_ok=True)
+    times = sorted(float(v) for v in args.at.split(","))
+    renderer = Gsk.CairoRenderer.new()
+    renderer.realize(None)
+    step = 1.0 / 60.0
+    t = 0.0
+    index = 0
+    viewport = Graphene.Rect().init(0, 0, width, height)
+    while index < len(times):
+        scene.update(t, width, height)
+        if t + step / 2 >= times[index]:
+            snapshot = Gtk.Snapshot.new()
+            scene.draw(snapshot, width, height, t)
+            node = snapshot.to_node()
+            target = out / f"frame-{times[index]:05.2f}s.png"
+            if node is not None:
+                renderer.render_texture(node, viewport).save_to_png(str(target))
+                print(target)
+            index += 1
+        t += step
+    renderer.unrealize()
+
+
+# --------------------------------------------------------------------------- commands
+
+def notify(headline, body=""):
+    if shutil.which("omarchy-notification-send"):
+        subprocess.run(["omarchy-notification-send", "-g", "󱄄", headline, body],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
+def is_enabled():
+    return OVERRIDE_LAUNCHER.exists() and not TOGGLE_OFF.exists()
+
+
+def cmd_run(args):
+    if not args.app_id:
+        args.app_id = WINDOWED_APP_ID if args.windowed else APP_ID
+    if not sys.stderr.isatty():
+        # Started by Hyprland, so nobody sees stderr: keep the last run's messages in a file.
+        try:
+            RUN_LOG.parent.mkdir(parents=True, exist_ok=True)
+            log = open(RUN_LOG, "w")
+            os.dup2(log.fileno(), 2)
+            sys.stderr = os.fdopen(2, "w", buffering=1)
+            print(f"{NAME} run {time.strftime('%Y-%m-%d %H:%M:%S')} monitor={args.monitor} app_id={args.app_id}", file=sys.stderr)
+        except OSError:
+            pass
+    return run_window(args)
+
+
+def cmd_preview(_args):
+    if not OVERRIDE_LAUNCHER.exists():
+        print(f"{NAME}: not set up yet, run `{NAME} setup` first", file=sys.stderr)
+        return 1
+    env = dict(os.environ, OMARCHY_SHIFTING_TILES_PREVIEW="1")
+    return subprocess.run([str(LAUNCHER), "force"], env=env, check=False).returncode
+
+
+def cmd_pictures(args):
+    cfg = load_config()
+    path = args.path
+    if args.select:
+        if not shutil.which("omarchy-file-select"):
+            print(f"{NAME}: omarchy-file-select is not available", file=sys.stderr)
+            return 2
+        result = subprocess.run(["omarchy-file-select", "--directory", "--title", "Pictures folder for the Shifting Tiles screensaver"],
+                                capture_output=True, text=True, check=False)
+        path = result.stdout.strip().splitlines()[0] if result.stdout.strip() else ""
+        if not path:
+            return 1
+    if not path:
+        pictures, source = collect_pictures(cfg)
+        where = f"{len(pictures)} pictures" + (" (from the theme's backgrounds, the folder has none)" if source == "theme" else "")
+        print(f"{cfg['pictures']}  ({where})")
+        return 0
+    folder = Path(path).expanduser()
+    if not folder.is_dir():
+        print(f"{NAME}: {folder} is not a folder", file=sys.stderr)
+        return 1
+    set_config_string("pictures", str(folder))
+    cfg["pictures"] = str(folder)
+    pictures, source = collect_pictures(cfg)
+    message = f"{len(pictures)} pictures in {folder}" if source == "folder" else f"no pictures in {folder}, showing the theme's backgrounds"
+    print(f"Pictures folder set to {folder}: {message}")
+    if args.select or not sys.stdout.isatty():
+        notify("Shifting Tiles", message)
+    return 0
+
+
+def cmd_config(_args):
+    ensure_config_file()
+    editor = shutil.which("omarchy-launch-editor")
+    if editor:
+        return subprocess.run([editor, str(CONFIG_FILE)], check=False).returncode
+    print(CONFIG_FILE)
+    return 0
+
+
+def monitor_sizes():
+    """[(name, logical width, logical height)] from Hyprland, without starting GTK."""
+    try:
+        out = subprocess.run(["hyprctl", "monitors", "-j"], capture_output=True, text=True, timeout=3).stdout
+        monitors = json.loads(out or "[]")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return []
+    sizes = []
+    for m in monitors:
+        scale = float(m.get("scale") or 1) or 1.0
+        width, height = m.get("width", 0), m.get("height", 0)
+        if m.get("transform", 0) in (1, 3, 5, 7):
+            width, height = height, width
+        sizes.append((m.get("name", "?"), round(width / scale), round(height / scale)))
+    return sizes
+
+
+def grid_summary(cfg):
+    grid = cfg["grid"]
+    fixed = int(grid["columns"]) and int(grid["rows"])
+    parts = []
+    for name, width, height in monitor_sizes():
+        columns, rows = Scene.grid_dimension(cfg, width, height)
+        parts.append(f"{columns} x {rows} on {name}")
+    if not parts:
+        return "unknown (no Hyprland monitors found)"
+    how = "from settings" if fixed else f"automatic from tile_size {grid['tile_size']}" + ("" if not (int(grid["columns"]) or int(grid["rows"])) else ", partly fixed")
+    return ", ".join(parts) + f"  ({how}; wide pictures take two cells)"
+
+
+def cmd_status(_args):
+    cfg = load_config()
+    colors = resolve_colors(cfg)
+    pictures, source = collect_pictures(cfg)
+    resolved = shutil.which("omarchy-launch-screensaver")
+    active = bool(resolved) and Path(resolved).resolve() == LAUNCHER.resolve()
+    rows = [
+        ("Shifting Tiles", "enabled" if is_enabled() else ("disabled (toggle)" if OVERRIDE_LAUNCHER.exists() else "not set up")),
+        ("Override", f"{OVERRIDE_LAUNCHER} -> {LAUNCHER}" if OVERRIDE_LAUNCHER.exists() else "not installed"),
+        ("Active in this shell", "yes" if active else "no (new login shells pick it up; the Omarchy shell uses one)"),
+        ("Pictures folder", f"{cfg['pictures']}"),
+        ("Pictures", f"{len(pictures)}" + (" from the theme's backgrounds (folder has none)" if source == "theme" else "")),
+        ("Grid", grid_summary(cfg)),
+        ("Theme", f"{theme_name() or 'unknown'}  background {colors['background']}  accent {colors['accent']}"),
+        ("Settings", str(CONFIG_FILE) + ("" if CONFIG_FILE.exists() else " (defaults, file not created yet)")),
+    ]
+    shell_json = HOME / ".config/omarchy/shell.json"
+    try:
+        idle = json.loads(shell_json.read_text()).get("idle", {})
+        rows.append(("Idle (shell.json)", f"screensaver after {idle.get('screensaver', 150)} s, lock after {idle.get('lock', 300)} s"))
+    except (OSError, ValueError):
+        pass
+    width = max(len(label) for label, _ in rows)
+    for label, value in rows:
+        print(f"{label:<{width}}  {value}")
+    return 0
+
+
+def cmd_enable(_args):
+    TOGGLE_OFF.unlink(missing_ok=True)
+    print("Shifting Tiles enabled")
+    return 0
+
+
+def cmd_disable(_args):
+    TOGGLE_OFF.parent.mkdir(parents=True, exist_ok=True)
+    TOGGLE_OFF.touch()
+    print("Shifting Tiles disabled; Omarchy's own screensaver is back")
+    return 0
+
+
+def cmd_toggle(args):
+    if TOGGLE_OFF.exists():
+        cmd_enable(args)
+        notify("Shifting Tiles enabled")
+    else:
+        cmd_disable(args)
+        notify("Shifting Tiles disabled", "Omarchy's own screensaver is back")
+    return 0
+
+
+def cmd_is_enabled(_args):
+    return 0 if is_enabled() else 1
+
+
+# --------------------------------------------------------------------------- setup
+
+BASHRC_BLOCK = f"""# {MARK_START}
+# Puts the omarchy-shifting-tiles override of omarchy-launch-screensaver ahead
+# of Omarchy's own commands on PATH. The Omarchy shell starts the screensaver
+# from a login shell, which reads this file. `omarchy-shifting-tiles unsetup`
+# removes it, and it does nothing once the override is gone.
+if [ -x "$HOME/.local/share/omarchy-shifting-tiles/override/omarchy-launch-screensaver" ]; then
+  _omarchy_shifting_tiles="$HOME/.local/share/omarchy-shifting-tiles/override"
+  PATH=":$PATH:"
+  PATH="${{PATH//":$_omarchy_shifting_tiles:"/":"}}"
+  PATH="$_omarchy_shifting_tiles:${{PATH#:}}"
+  PATH="${{PATH%:}}"
+  unset _omarchy_shifting_tiles
+fi
+# {MARK_END}
+"""
+
+HYPRLAND_BLOCK = f"""-- {MARK_START}
+-- Puts the omarchy-shifting-tiles override of omarchy-launch-screensaver ahead
+-- of Omarchy's own commands on PATH for everything Hyprland starts (menu,
+-- keybindings). Takes effect at the next login. `omarchy-shifting-tiles unsetup`
+-- removes it, and it does nothing once the override is gone.
+do
+  local dir = "{OVERRIDE_DIR}"
+  local override = io.open(dir .. "/omarchy-launch-screensaver")
+  if override then
+    override:close()
+    local path = {{ dir }}
+    for entry in (os.getenv("PATH") or ""):gmatch("[^:]+") do
+      if entry ~= dir then table.insert(path, entry) end
+    end
+    hl.env("PATH", table.concat(path, ":"))
+  end
+end
+-- {MARK_END}
+"""
+
+MENU_BLOCK = f"""  // {MARK_START}
+  // Style > Screensaver, added by omarchy-shifting-tiles. `omarchy-shifting-tiles unsetup` removes it.
+  "style.screensaver.shifting-tiles": {{"icon":"󱄄","label":"Use Shifting Tiles","description":"On/off switch: your pictures instead of Omarchy's terminal screensaver (Preview shows it)","when":"command -v omarchy-shifting-tiles >/dev/null","checked":"omarchy-shifting-tiles is-enabled","action":"omarchy-shifting-tiles toggle"}},
+  "style.screensaver.pictures": {{"icon":"󰝰","label":"Pictures Folder","description":"Pick the folder of pictures to show","when":"command -v omarchy-shifting-tiles >/dev/null","action":"omarchy-shifting-tiles pictures --select"}},
+  "style.screensaver.settings": {{"icon":"󰏫","label":"Shifting Tiles Settings","description":"Edit ~/.config/omarchy-shifting-tiles/config.toml","when":"command -v omarchy-shifting-tiles >/dev/null","action":"omarchy-shifting-tiles config"}},
+  "style.screensaver.preview": {{"icon":"","label":"Preview","when":"command -v omarchy-shifting-tiles >/dev/null","action":"omarchy-shifting-tiles preview"}},
+  // {MARK_END}
+"""
+
+
+HOOK_SCRIPT = f"""#!/bin/bash
+# Re-applies the omarchy-shifting-tiles setup after `omarchy update`, in case a
+# migration refreshed ~/.bashrc, hyprland.lua or the menu. It leaves the on/off
+# switch alone. `omarchy-shifting-tiles unsetup` removes this hook.
+[[ -x "$HOME/.local/bin/{NAME}" ]] && "$HOME/.local/bin/{NAME}" setup --quiet
+exit 0
+"""
+
+
+def strip_block(lines):
+    """Remove a previously inserted marked block from a list of lines."""
+    start = end = None
+    for index, line in enumerate(lines):
+        if MARK_START in line and start is None:
+            start = index
+        if MARK_END in line and start is not None:
+            end = index
+            break
+    if start is None or end is None:
+        return lines, False
+    return lines[:start] + lines[end + 1:], True
+
+
+def backup_once(path):
+    backup = path.with_name(path.name + f".bak.{NAME}")
+    if path.exists() and not backup.exists():
+        shutil.copy(path, backup)
+
+
+def upsert_block(path, block, placement):
+    """Insert the marked block into path (replacing any earlier copy).
+
+    placement: "append", "top", ("after", regex) or "after-brace".
+    """
+    lines = path.read_text().splitlines(keepends=True) if path.exists() else []
+    lines, _ = strip_block(lines)
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    block_lines = block.splitlines(keepends=True)
+    at = len(lines)
+    if placement == "top":
+        at = 0
+    elif placement == "after-brace":
+        at = next((i + 1 for i, line in enumerate(lines) if line.strip() == "{"), 0)
+    elif isinstance(placement, tuple):
+        pattern = re.compile(placement[1])
+        at = next((i + 1 for i, line in enumerate(lines) if pattern.search(line)), 0)
+    if placement == "after-brace" and not lines:
+        block_lines = ["{\n", *block_lines, "}\n"]
+        at = 0
+    backup_once(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(lines[:at] + block_lines + lines[at:]))
+
+
+def remove_block(path):
+    if not path.exists():
+        return False
+    lines, removed = strip_block(path.read_text().splitlines(keepends=True))
+    if removed:
+        path.write_text("".join(lines))
+    return removed
+
+
+def link(target, destination):
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.is_symlink() or destination.exists():
+        if destination.is_symlink() and destination.resolve() == target.resolve():
+            return
+        if destination.is_symlink() or destination.is_file():
+            destination.unlink()
+        else:
+            raise SystemExit(f"{NAME}: {destination} exists and is not a file, remove it first")
+    destination.symlink_to(target)
+
+
+def hyprland_config_errors():
+    if not shutil.which("hyprctl"):
+        return ""
+    try:
+        return subprocess.run(["hyprctl", "configerrors"], capture_output=True, text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def cmd_setup(args):
+    for tool in ("hyprctl", "jq", "socat"):
+        if not shutil.which(tool):
+            print(f"{NAME}: {tool} is needed and not installed", file=sys.stderr)
+            return 1
+    fresh = not OVERRIDE_LAUNCHER.exists()
+    created = ensure_config_file()
+    link(LAUNCHER, OVERRIDE_LAUNCHER)
+    link(HERE / NAME, BIN_DIR / NAME)
+    upsert_block(BASHRC, BASHRC_BLOCK, ("after", r"env-bootstrap"))
+    upsert_block(HYPRLAND_LUA, HYPRLAND_BLOCK, "append")
+    upsert_block(MENU_FILE, MENU_BLOCK, "after-brace")
+    HOOK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    HOOK_FILE.write_text(HOOK_SCRIPT)
+    HOOK_FILE.chmod(0o755)
+    if fresh:
+        TOGGLE_OFF.unlink(missing_ok=True)
+    if getattr(args, "quiet", False):
+        return 0
+
+    cfg = load_config()
+    pictures, source = collect_pictures(cfg)
+    print(f"Installed {NAME}.")
+    print(f"  override   {OVERRIDE_LAUNCHER} -> {LAUNCHER}")
+    print(f"  command    {BIN_DIR / NAME}")
+    print(f"  settings   {CONFIG_FILE}" + ("  (created)" if created else ""))
+    print(f"  PATH       {BASHRC} and {HYPRLAND_LUA} (marked blocks)")
+    print(f"  menu       {MENU_FILE}: Style > Screensaver")
+    print(f"  hook       {HOOK_FILE} (re-applies this after `omarchy update`)")
+    if not fresh and TOGGLE_OFF.exists():
+        print(f"  switch     currently OFF; `{NAME} enable` turns Shifting Tiles back on")
+    print(f"  pictures   {cfg['pictures']}: {len(pictures)} pictures"
+          + (" (none there yet, the theme's backgrounds are shown instead)" if source == "theme" else ""))
+    print()
+    print("The idle screensaver now uses Shifting Tiles. Menu and keybinding launches")
+    print("follow at the next login. Try it now with:  omarchy-shifting-tiles preview")
+    errors = hyprland_config_errors()
+    if errors and "no errors" not in errors.lower():
+        print(f"\nhyprctl configerrors reports:\n{errors}", file=sys.stderr)
+    return 0
+
+
+def cmd_unsetup(_args):
+    for path in (OVERRIDE_LAUNCHER, BIN_DIR / NAME):
+        if path.is_symlink():
+            path.unlink()
+    HOOK_FILE.unlink(missing_ok=True)
+    for path in (BASHRC, HYPRLAND_LUA, MENU_FILE):
+        remove_block(path)
+    TOGGLE_OFF.unlink(missing_ok=True)
+    print(f"Removed {NAME}; Omarchy's own screensaver is back. Settings kept in {CONFIG_FILE}.")
+    return 0
+
+
+# --------------------------------------------------------------------------- main
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog=NAME, description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command")
+
+    run = sub.add_parser("run", help="open the screensaver window on one monitor")
+    run.add_argument("--monitor", default="", help="Hyprland monitor name, for example eDP-1")
+    run.add_argument("--app-id", default="", help=f"Wayland app id (default {APP_ID})")
+    run.add_argument("--windowed", action="store_true", help="a normal window instead of fullscreen, for trying things out")
+    run.add_argument("--max-seconds", type=float, default=0, help="exit after this long")
+    run.add_argument("--seed", type=int, default=None)
+    run.add_argument("--verbose", action="store_true")
+    run.set_defaults(func=cmd_run)
+
+    sub.add_parser("preview", help="start the screensaver now on every monitor").set_defaults(func=cmd_preview)
+
+    pictures = sub.add_parser("pictures", help="show or set the pictures folder")
+    pictures.add_argument("path", nargs="?", help="full path to the folder")
+    pictures.add_argument("--select", action="store_true", help="pick the folder with the desktop folder chooser")
+    pictures.set_defaults(func=cmd_pictures)
+
+    sub.add_parser("config", help="open the settings file in your editor").set_defaults(func=cmd_config)
+    sub.add_parser("status", help="show what is configured").set_defaults(func=cmd_status)
+    sub.add_parser("enable", help="use Shifting Tiles as the screensaver").set_defaults(func=cmd_enable)
+    sub.add_parser("disable", help="go back to Omarchy's own screensaver").set_defaults(func=cmd_disable)
+    sub.add_parser("toggle", help="switch between the two").set_defaults(func=cmd_toggle)
+    sub.add_parser("is-enabled", help="exit 0 when Shifting Tiles is the screensaver").set_defaults(func=cmd_is_enabled)
+
+    render = sub.add_parser("render", help="draw frames to PNG files without opening a window")
+    render.add_argument("--out", default="shifting-tiles-frames", help="folder for the PNG files")
+    render.add_argument("--at", default="0.5,3,6.3,6.6,12", help="seconds into the animation to capture, comma separated")
+    render.add_argument("--size", default="", help="WIDTHxHEIGHT in logical pixels (default: first monitor)")
+    render.add_argument("--scale", default="", help="output scale (default: first monitor)")
+    render.add_argument("--seed", type=int, default=None)
+    render.set_defaults(func=cmd_render)
+
+    setup = sub.add_parser("setup", help="install into Omarchy")
+    setup.add_argument("--quiet", action="store_true", help="no report; used by the post-update hook")
+    setup.set_defaults(func=cmd_setup)
+    sub.add_parser("unsetup", help="remove from Omarchy").set_defaults(func=cmd_unsetup)
+
+    args = parser.parse_args(argv)
+    if not args.command:
+        return cmd_status(args)
+    return args.func(args) or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

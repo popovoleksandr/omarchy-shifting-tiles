@@ -1,0 +1,114 @@
+#!/bin/bash
+
+# omarchy-shifting-tiles: override of omarchy-launch-screensaver.
+#
+# Omarchy's shell runs `omarchy-launch-screensaver` when you have been idle for
+# `idle.screensaver` seconds (shell.json), and the menu runs it with `force`.
+# This override keeps that contract but opens the Shifting Tiles screensaver on
+# every monitor instead of the terminal one. Each window has the class
+# org.omarchy.screensaver, so Omarchy's window rules (fullscreen, floating) and
+# its idle tracking apply unchanged.
+#
+# Since Omarchy 4.5 a window rule sends every org.omarchy.screensaver window to
+# "special:screensaver silent", which parks it out of sight unless the launcher
+# names a visible special workspace through an exec rule. Without that rule the
+# screensaver never appears, never gets the key or pointer event that would end
+# it, keeps the pointer hidden, and the idle lock still fires on schedule. So,
+# like Omarchy's own launcher, each window starts with
+# "[workspace special:screensaver-<monitor>]", or on a special workspace that
+# monitor already shows (the scratchpad, say) so that one stays open afterwards.
+#
+# `omarchy-shifting-tiles disable` hands back to Omarchy's own screensaver
+# without uninstalling; `omarchy-shifting-tiles unsetup` removes the override.
+
+here=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)
+app="$here/omarchy-shifting-tiles"
+stock="${OMARCHY_PATH:-/usr/share/omarchy}/bin/omarchy-launch-screensaver"
+
+if [[ ! -x $app ]] || { [[ -f "$HOME/.local/state/omarchy/toggles/shifting-tiles-off" ]] && [[ -z ${OMARCHY_SHIFTING_TILES_PREVIEW:-} ]]; }; then
+  exec "$stock" "$@"
+fi
+
+# Exit early if a screensaver is already up. Ask Hyprland for windows of the
+# class rather than grepping command lines, which any shell mentioning the
+# class name would match.
+screensaver_running() {
+  hyprctl clients -j 2>/dev/null | jq -e 'any(.[]; .class == "org.omarchy.screensaver")' >/dev/null 2>&1 ||
+    pgrep -f "omarchy-shifting-tiles run --app-id" >/dev/null
+}
+screensaver_running && exit 0
+
+# Allow the screensaver to be turned off but also force started
+if omarchy-toggle-enabled screensaver-off && [[ ${1:-} != "force" ]]; then
+  exit 1
+fi
+
+focused=$(omarchy-hyprland-monitor-focused 2>/dev/null)
+
+hypr_focus_monitor() {
+  hyprctl dispatch "hl.dsp.focus({ monitor = \"$1\" })" >/dev/null 2>&1 || hyprctl dispatch focusmonitor "$1" >/dev/null
+}
+
+# Focus each screensaver window explicitly as soon as Hyprland reports it open,
+# so keys end it rather than reaching the window behind it, and so it sees the
+# focus changes it watches for the lock screen. Hyprland normally focuses a
+# window it maps onto a shown special workspace itself; this is a safety net.
+hypr_focus_window() {
+  [[ -n $1 ]] || return 0
+  hyprctl dispatch "hl.dsp.focus({ window = \"address:0x$1\" })" >/dev/null 2>&1 || hyprctl dispatch focuswindow "address:0x$1" >/dev/null
+}
+
+# Starts a command with the "[workspace ...]" exec rule, which outranks the
+# "special:screensaver silent" window rule and opens that special workspace.
+hypr_exec() {
+  local command
+  printf -v command '%q ' "$@"
+
+  hyprctl dispatch "hl.dsp.exec_cmd([[[workspace $workspace] $command]])" >/dev/null 2>&1 ||
+    hyprctl dispatch exec -- "[workspace $workspace]" bash -lc "$command" >/dev/null
+}
+
+SOCKET="$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket2.sock"
+
+# Open Hyprland's event stream before spawning anything, so a window that maps
+# quickly can't emit its openwindow event before we are listening for it.
+exec {events}< <(socat -U - "UNIX-CONNECT:$SOCKET" 2>/dev/null)
+
+# A new window maps on whatever monitor is focused at that moment. Block until
+# this monitor's screensaver actually opens before moving focus on, otherwise
+# the windows all pile onto the last monitor. The deadline is a safety net.
+# Leaves the new window's address (without 0x) in screensaver_address.
+wait_for_screensaver_window() {
+  local line deadline=$((SECONDS + 5))
+  screensaver_address=
+  while ((SECONDS < deadline)) && IFS= read -r -t $((deadline - SECONDS)) -u "$events" line; do
+    if [[ $line == openwindow\>\>*,org.omarchy.screensaver,* ]]; then
+      screensaver_address=${line#openwindow>>}
+      screensaver_address=${screensaver_address%%,*}
+      return 0
+    fi
+  done
+  return 1
+}
+
+while read -r m special; do
+  hypr_focus_monitor "$m"
+  # Share a special workspace that is already showing, like the scratchpad, so it is still open afterwards.
+  workspace=${special:-special:screensaver-$m}
+  hypr_exec "$app" run --app-id org.omarchy.screensaver --monitor "$m"
+  wait_for_screensaver_window && hypr_focus_window "$screensaver_address"
+done < <(hyprctl monitors -j | jq -r '.[] | "\(.name) \(.specialWorkspace.name)"')
+
+[[ -n $focused ]] && hypr_focus_monitor "$focused"
+
+# Emptying a special workspace focuses its monitor, so the last screensaver to
+# close would take focus with it. Hand focus back to the monitor that had it
+# once they are all gone. The class goes through the environment: in argv, the
+# lock's pkill of the screensaver would take this watcher down with it.
+(
+  while hyprctl clients -j | SCREENSAVER=org.omarchy.screensaver jq -e 'any(.[]; .mapped and .class == env.SCREENSAVER)' >/dev/null; do
+    IFS= read -r -u "$events" line || exit
+  done
+  [[ -n $focused ]] && hypr_focus_monitor "$focused"
+) >/dev/null 2>&1 &
+exit 0
