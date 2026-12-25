@@ -67,3 +67,14 @@ logo_background = ""   # the logo tile's background; theme: lighter_background
 keyboard = true        # any key ends the screensaver
 mouse = true           # moving, clicking or scrolling the mouse ends it
 mouse_threshold = 24   # pixels the pointer must move first
+
+[lock]
+# The lock screen (where you type your password) normally shows the wallpaper,
+# blurred. After `omarchy-shifting-tiles lock-blur on` (or Style > Screensaver >
+# Blur Screensaver on Lock Screen in the Omarchy menu) it shows the screensaver
+# instead, this much blurred:
+blur = 50   # 0 = sharp ... 100 = as blurred as Omarchy's own lock screen
+# true: every lock shows it, also one from the lock key or the menu while no
+# screensaver runs (then the screensaver's last picture). false: only a lock
+# that comes up over the running screensaver; any other shows the wallpaper.
+always = true

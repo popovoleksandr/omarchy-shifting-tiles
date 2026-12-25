@@ -33,8 +33,8 @@ The installer (`omarchy-shifting-tiles setup`):
   the Omarchy shell spawns, effective at once) and `~/.config/hypr/hyprland.lua`
   (for menu and keybinding launches, effective at the next login);
 - links the `omarchy-shifting-tiles` command into `~/.local/bin`;
-- adds Pictures Folder, Settings, Preview and an on/off switch under
-  Style > Screensaver in the Omarchy menu;
+- adds Pictures Folder, Settings, Preview, an on/off switch and a switch for
+  the lock screen blur under Style > Screensaver in the Omarchy menu;
 - creates `~/.config/omarchy-shifting-tiles/config.toml` if missing;
 - installs a `post-update` hook that re-applies all of the above after
   `omarchy update`, without touching the on/off switch.
@@ -42,6 +42,16 @@ The installer (`omarchy-shifting-tiles setup`):
 Every file it touches gets a one-time `.bak.omarchy-shifting-tiles` copy.
 `omarchy refresh hyprland` or `omarchy refresh config` would remove the
 blocks; run `omarchy-shifting-tiles setup` again afterwards.
+
+What takes effect when:
+
+- The idle screensaver is Shifting Tiles as soon as the installer has run.
+- Launches from the menu and from a keybinding follow at the next login.
+- The blurred screensaver on the lock screen is **not** switched on by the
+  installer, because it replaces Omarchy's lock screen with a copy (see
+  [Lock screen](#lock-screen)). `omarchy-shifting-tiles lock-blur on`, or its
+  switch in the menu, turns it on. That takes effect at once, with no new
+  login, and it stays on across `omarchy update`.
 
 Try it right away:
 
@@ -99,6 +109,7 @@ lists them with their defaults:
 | `[branding]` | the logo tile: `enabled`, `every` (one in N shifts), `file` |
 | `[colors]` | overrides for `background`, `accent`, `logo_text`, `logo_background`; empty means the theme's colour |
 | `[exit]` | `keyboard`, `mouse`, `mouse_threshold` |
+| `[lock]` | `blur`, how blurred the screensaver is on the lock screen (see [Lock screen](#lock-screen)) |
 
 Colours come from `~/.local/state/omarchy/current/theme/colors.toml`, so a
 theme change is picked up at the next start.
@@ -118,6 +129,66 @@ columns follows `tile_size` (cells about that many pixels wide), and with
 Horizontal pictures take two cells of a row; a grid with one column shows
 everything in single cells.
 
+## Lock screen
+
+Omarchy's lock screen (where you type your password) shows the wallpaper,
+blurred. With `lock-blur` on it shows the screensaver instead, as blurred as
+you set:
+
+```
+omarchy-shifting-tiles lock-blur on     # or the menu: Style > Screensaver > Blur Screensaver on Lock Screen
+omarchy-shifting-tiles lock-blur off
+```
+
+It is off until you switch it on; installing does not. Switching takes effect
+at once, for the very next lock, with no new login: the bar flickers once
+while the shell takes the changed lock screen in. It stays as you set it
+across `omarchy update`, and `omarchy-shifting-tiles lock-blur` says which
+way it is.
+
+```toml
+[lock]
+blur = 50       # 0 = sharp ... 100 = as blurred as Omarchy's own lock screen
+always = true   # false: only a lock that comes up over the running screensaver
+```
+
+What is behind the prompt is a still. A lock that comes up over the running
+screensaver shows the tiles as they were at that moment. Any other lock (the
+lock key, the menu, closing the lid) shows the screensaver's last picture, or,
+before the screensaver has run once, a picture of it that `lock-blur on` draws
+off screen. With `always = false` such a lock shows the wallpaper as before.
+The settings are read each time the screensaver starts.
+
+Omarchy has no setting for what its lock screen draws, so `lock-blur on`
+works on a copy of it: Omarchy's lock screen plugin, copied to
+`~/.config/omarchy/plugins/<you>.lock-<letters>` the way `omarchy plugin clone
+omarchy.lock` copies it, which the shell then runs instead of its own. This
+add-on adds one file to the copy (`ShiftingTilesBackdrop.qml`) and a `Loader`
+for it to `LockView.qml`. Nothing about how the password is checked changes.
+While the screensaver runs it saves a small picture of itself every second or
+two under `$XDG_RUNTIME_DIR/omarchy-shifting-tiles/`, once its grid has filled,
+and as it ends it moves the last one to
+`~/.local/state/omarchy-shifting-tiles/lock/`. The copy shows the first of
+the two it finds. With `always = false` nothing is kept: the picture is
+removed once the session is unlocked.
+
+The Omarchy shell reads a plugin's files once and keeps what it read until it
+restarts, and it keeps the lock screen loaded while it reloads its other
+plugins. A copy that is changed after the shell has seen it therefore goes on
+running as it was. That is why the copy is not made with `omarchy plugin clone`
+itself (which shows the shell the plain copy first), why it gets a new folder
+name every time it is made, and why an edit of yours to the copy does nothing
+until the shell restarts. `lock-blur on` reports success only after the lock
+screen that is running has itself confirmed that it has the addition; when it
+has not, the copy is removed again and Omarchy's own lock screen stays.
+
+A copy does not follow Omarchy's updates by itself. So `setup`, which the
+post-update hook runs after every `omarchy update`, and the launcher make the
+copy anew from the new original whenever that has changed. When a new Omarchy
+no longer has the place for the addition, they remove the copy and Omarchy's
+own lock screen is back. The lock screen is never swapped while the screen is
+locked, and a copy of the lock screen that you made yourself is left alone.
+
 ## Commands
 
 ```
@@ -127,13 +198,14 @@ omarchy-shifting-tiles pictures [PATH]   show or set the pictures folder (--sele
 omarchy-shifting-tiles config            open the settings file
 omarchy-shifting-tiles enable|disable|toggle
                                          switch between Shifting Tiles and Omarchy's own screensaver
+omarchy-shifting-tiles lock-blur on|off  the lock screen shows the screensaver, blurred
 omarchy-shifting-tiles render --out DIR  draw frames to PNG files without opening a window
 omarchy-shifting-tiles setup|unsetup     install into, or remove from, Omarchy
 ```
 
 `disable` keeps everything installed but hands the screensaver back to
 Omarchy's `ttfx` animation; `unsetup` removes the links, the `PATH` blocks and
-the menu entries, and keeps your settings file.
+the menu entries and the lock screen copy, and keeps your settings file.
 
 ## How it works
 
@@ -147,8 +219,21 @@ open (the network panel, a menu, the app grid): those sit on the overlay
 layer, above every window, and hold the keyboard. The window asks for
 fullscreen itself, and the launcher sets it when Hyprland did not grant it,
 which happens to a window that maps while a layer surface has the keyboard.
-Omarchy's idle service tracks it like the stock
-one: closing the windows before the lock deadline counts as activity.
+The launcher only focuses a window that Hyprland did not focus itself, because
+focusing by command also moves the pointer to the middle of the window, and
+the screensaver gives the pointer a moment to settle before it counts a move
+as yours.
+
+The lock still comes `idle.lock` seconds after you stopped using the computer
+(`~/.config/omarchy/shell.json`), but the screensaver has to ask for it.
+Hyprland tells idle timers of "activity" whenever a window opens or closes,
+Omarchy's idle service then calls its lock off and starts counting again, and
+the lock would come `idle.screensaver` seconds late. (Omarchy's own
+screensaver is a layer surface, which does not have that effect.) So the
+launcher passes the screensaver the time the lock is due, and the screensaver
+runs `omarchy-system-lock` then, unless idle has been switched off or an app
+is holding it by that time. A screensaver started from the menu or with
+`preview` never asks for the lock.
 
 Each window is a GTK 4 widget that draws with the GPU through GSK. Pictures
 are decoded in a background thread, scaled down to what a tile needs, and
@@ -174,6 +259,12 @@ down with it.
   clicked; `omarchy-shifting-tiles enable` turns it back on.
 - Nothing appears when it should: `~/.local/state/omarchy-shifting-tiles/run.log`
   holds the last window's messages, including why it exited.
+- Neither the screensaver nor the lock comes: something is holding idle. A
+  browser tab that plays video does, and so does Omarchy's Stay Awake switch.
+  `omarchy-shell idle status` names it under `appInhibitors` and `stayAwake`.
+- The lock screen shows the wallpaper: `omarchy-shifting-tiles lock-blur`
+  says whether the blur is on, and `lock-blur on` switches it on again, for
+  instance after an Omarchy update that it could not follow.
 - The pointer stays hidden after the screensaver was killed outright: it is
   hidden through Hyprland while the screensaver runs and restored when it
   ends; `hyprctl keyword cursor:invisible false` brings it back by hand, as

@@ -15,6 +15,7 @@ Subcommands:
   status      what is configured and whether the override is active
   enable, disable, toggle, is-enabled
   render      draw frames to PNG files without opening a window
+  lock-blur   on, off: the lock screen shows the screensaver, blurred
   setup       install into Omarchy (PATH override, menu entries, settings file)
   unsetup     remove it again (keeps your settings file)
 """
@@ -32,6 +33,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tomllib
@@ -62,6 +64,15 @@ HYPRLAND_LUA = HOME / ".config/hypr/hyprland.lua"
 MENU_FILE = HOME / ".config/omarchy/extensions/omarchy-menu.jsonc"
 HOOK_FILE = HOME / ".config/omarchy/hooks/post-update.d/omarchy-shifting-tiles.hook"
 RUN_LOG = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / NAME / "run.log"
+RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / NAME
+KEPT_DIR = RUN_LOG.parent / "lock"
+PLUGINS_DIR = HOME / ".config/omarchy/plugins"
+LOCK_PLUGIN = "omarchy.lock"
+LOCK_SOURCE = OMARCHY_PATH / "shell/plugins/lock"
+LOCK_VIEW = "LockView.qml"
+LOCK_BACKDROP = "ShiftingTilesBackdrop.qml"
+LOCK_BACKDROP_SOURCE = REPO / "lock" / LOCK_BACKDROP
+LOCK_STAMP = ".omarchy-shifting-tiles.json"
 MARK_START = f">>> {NAME} >>>"
 MARK_END = f"<<< {NAME} <<<"
 
@@ -77,6 +88,7 @@ DEFAULTS = {
     "branding": {"enabled": True, "every": 8, "file": "~/.config/omarchy/branding/screensaver.txt"},
     "colors": {"background": "", "accent": "", "logo_text": "", "logo_background": ""},
     "exit": {"keyboard": True, "mouse": True, "mouse_threshold": 24},
+    "lock": {"blur": 50, "always": True},
 }
 
 BRANDING_KEY = "<omarchy-branding>"
@@ -567,6 +579,7 @@ class Scene:
         self.now = 0.0
         self.next_fill = 0.0
         self.next_shift = None
+        self.full_since = None
         self.shift_count = 0
         self._layouts = {}
         self._pango_context = None
@@ -600,7 +613,12 @@ class Scene:
         self.size = (width, height)
         self.next_fill = 0.0
         self.next_shift = None
+        self.full_since = None
         self._layouts.clear()
+
+    def settled(self):
+        """Every cell has had its picture, and the last of them has finished coming in."""
+        return self.full_since is not None and self.now - self.full_since >= max(0.05, float(self.cfg["motion"]["duration"]))
 
     def cell_rect(self, col, row, span=1):
         cw, ch = self.cell
@@ -740,6 +758,8 @@ class Scene:
             self.next_fill = now + 0.09
             return
 
+        if self.full_since is None:
+            self.full_since = now
         if self.next_shift is None:
             self.next_shift = now + interval
         if now >= self.next_shift:
@@ -1021,6 +1041,31 @@ def make_store(scene, cfg, scale, rng, tile_count, share=None):
     return store, source
 
 
+def capture(renderer, scene, width, height, factor):
+    """What the scene shows now as a GdkPixbuf, scaled by factor; None when it draws nothing."""
+    Gdk, GdkPixbuf, _, _, Graphene, _, Gtk, *_ = gtk_modules()
+    snapshot = Gtk.Snapshot.new()
+    snapshot.scale(factor, factor)
+    scene.draw(snapshot, width, height, scene.now)
+    node = snapshot.to_node()
+    if node is None:
+        return None
+    viewport = Graphene.Rect().init(0, 0, max(1, round(width * factor)), max(1, round(height * factor)))
+    texture = renderer.render_texture(node, viewport)
+    downloader = Gdk.TextureDownloader.new(texture)
+    downloader.set_format(Gdk.MemoryFormat.R8G8B8)
+    data, stride = downloader.download_bytes()
+    return GdkPixbuf.Pixbuf.new_from_bytes(data, GdkPixbuf.Colorspace.RGB, False, 8,
+                                           texture.get_width(), texture.get_height(), stride)
+
+
+# Hyprland moves the pointer to the middle of a window it is told to focus,
+# which the launcher may do just after the screensaver opens. That looks like
+# a hand on the mouse, so where the pointer is only counts once it has had this
+# long since the screensaver first saw it.
+POINTER_SETTLE = 0.8  # s
+
+
 def run_window(opts):
     Gdk, _, Gio, GLib, _, _, Gtk, *_ = gtk_modules()
     warnings.filterwarnings("ignore", message=".*unix_signal_add.*")
@@ -1053,8 +1098,12 @@ def run_window(opts):
             self.socket = None
             self.buffer = b""
             self.pointer_origin = None
+            self.pointer_since = None
             self.pointer_events = 0
             self.cursor_hidden = False
+            self.window = None
+            self.widget = None
+            self.lock_snapshot = None
 
         def do_activate(self):
             display = Gdk.Display.get_default()
@@ -1080,6 +1129,7 @@ def run_window(opts):
             window.set_default_size(width, height)
             widget = SaverWidget()
             window.set_child(widget)
+            self.window, self.widget = window, widget
             window.set_cursor(Gdk.Cursor.new_from_name("none", None))
             self.install_controllers(window, widget)
             if not opts.windowed:
@@ -1097,7 +1147,49 @@ def run_window(opts):
                 GLib.unix_signal_add(GLib.PRIORITY_HIGH, signum, self.on_signal, signum)
             if opts.max_seconds > 0:
                 GLib.timeout_add(int(opts.max_seconds * 1000), lambda: self.finish("time is up") or False)
+            if opts.lock_after > 0:
+                GLib.timeout_add(int(opts.lock_after * 1000), self.lock_when_due)
             self.store.start()
+            self.lock_snapshot = lock_snapshot_for(opts, monitor, cfg)
+            if self.lock_snapshot is not None:
+                GLib.timeout_add(LOCK_SNAPSHOT_EVERY, self.snap_for_lock)
+
+        def lock_when_due(self):
+            """Ask Omarchy for the lock at the time its idle settings give (see LOCK DUE)."""
+            if self.done:
+                return GLib.SOURCE_REMOVE
+            status = idle_status()
+            if not status.get("enabled") or not status.get("lock") or session_locked() is not False:
+                print(f"{NAME}: the lock is due, but idle is off or held by an app, or the screen is locked: left alone", file=sys.stderr)
+                return GLib.SOURCE_REMOVE
+            print(f"{NAME}: asking Omarchy for the lock, due {opts.lock_after:.0f} s after the screensaver began", file=sys.stderr)
+            try:
+                subprocess.Popen(["omarchy-system-lock"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+            except OSError as error:
+                print(f"{NAME}: could not ask for the lock: {error}", file=sys.stderr)
+            return GLib.SOURCE_REMOVE
+
+        def snap_for_lock(self):
+            """Save what is on screen now, for the lock screen to show blurred."""
+            shot = self.lock_snapshot
+            if self.done or shot.broken:
+                return GLib.SOURCE_REMOVE
+            width, height = self.widget.get_width(), self.widget.get_height()
+            renderer = self.window.get_renderer()
+            # A grid that is still filling is no picture to show, let alone to keep.
+            if shot.busy or renderer is None or width <= 0 or height <= 0 or not scene.settled():
+                return GLib.SOURCE_CONTINUE
+            try:
+                pixbuf = capture(renderer, scene, width, height, shot.scale)
+            except GLib.Error as error:
+                shot.broken = True
+                print(f"{NAME}: no picture for the lock screen: {error}", file=sys.stderr)
+                return GLib.SOURCE_REMOVE
+            if pixbuf is not None:
+                shot.busy = True
+                threading.Thread(target=shot.save, args=(pixbuf,), daemon=True).start()
+            return GLib.SOURCE_CONTINUE
 
         @staticmethod
         def find_monitor(display, name):
@@ -1133,12 +1225,14 @@ def run_window(opts):
             # The first few pointer events go to the log, to tell "no events arrive"
             # from "events arrive but the threshold was not met".
             self.pointer_events += 1
+            if self.pointer_since is None:
+                self.pointer_since = time.monotonic()
             if self.pointer_events <= 4:
                 print(f"{NAME}: pointer {what} at {x:.0f},{y:.0f}", file=sys.stderr)
 
         def on_motion(self, x, y, threshold):
             self.on_pointer("motion", x, y)
-            if self.pointer_origin is None:
+            if self.pointer_origin is None or time.monotonic() - self.pointer_since < POINTER_SETTLE:
                 self.pointer_origin = (x, y)
                 return
             ox, oy = self.pointer_origin
@@ -1240,6 +1334,8 @@ def run_window(opts):
             if opts.app_id == APP_ID and not opts.windowed:
                 self.set_cursor_hidden(False)
                 self.close_siblings()
+            if self.lock_snapshot is not None:
+                self.lock_snapshot.hand_over()
             self.quit()
 
         @staticmethod
@@ -1330,7 +1426,7 @@ def cmd_run(args):
             log = open(RUN_LOG, "w")
             os.dup2(log.fileno(), 2)
             sys.stderr = os.fdopen(2, "w", buffering=1)
-            print(f"{NAME} run {time.strftime('%Y-%m-%d %H:%M:%S')} monitor={args.monitor} app_id={args.app_id} session={args.session}", file=sys.stderr)
+            print(f"{NAME} run {time.strftime('%Y-%m-%d %H:%M:%S')} monitor={args.monitor} app_id={args.app_id} session={args.session} lock_after={args.lock_after:g}", file=sys.stderr)
         except OSError:
             pass
     return run_window(args)
@@ -1432,6 +1528,9 @@ def cmd_status(_args):
         ("Theme", f"{theme_name() or 'unknown'}  background {colors['background']}  accent {colors['accent']}"),
         ("Settings", str(CONFIG_FILE) + ("" if CONFIG_FILE.exists() else " (defaults, file not created yet)")),
     ]
+    blur_folder = lock_blur_folder()
+    rows.append(("Lock screen", f"shows the screensaver, blurred (level {lock_blur_level(cfg)}), {lock_blur_when(cfg)}" if blur_folder
+                 else "Omarchy's own (`lock-blur on` makes it show the screensaver, blurred)"))
     shell_json = HOME / ".config/omarchy/shell.json"
     try:
         idle = json.loads(shell_json.read_text()).get("idle", {})
@@ -1469,6 +1568,691 @@ def cmd_toggle(args):
 
 def cmd_is_enabled(_args):
     return 0 if is_enabled() else 1
+
+
+# --------------------------------------------------------------------------- lock screen
+#
+# Omarchy's lock screen (the password prompt) draws the wallpaper, blurred, and
+# has no setting for anything else. `lock-blur on` makes it draw the screensaver
+# it came up over instead:
+#
+#   - A copy of Omarchy's lock screen plugin goes to
+#     ~/.config/omarchy/plugins/<user>.lock-<token>, made the way `omarchy
+#     plugin clone omarchy.lock` makes one, and the shell runs it in place of
+#     its own. Two things are added to the copy: ShiftingTilesBackdrop.qml, and
+#     a Loader for it in LockView.qml, above the blurred wallpaper.
+#   - The shell reads a QML file once and never again until it restarts
+#     (Quickshell has no way to drop a loaded component), and it keeps the lock
+#     screen loaded across its plugin reloads. A copy that is changed after the
+#     shell has seen it therefore keeps running as it was. So the copy is
+#     complete before the shell can see it, and every copy gets a folder name
+#     the shell has not loaded from. `omarchy plugin clone` itself cannot be
+#     used for that reason: it shows the shell the unchanged copy first.
+#   - The backdrop leaves a mark in RUNTIME_DIR when the shell creates it. That
+#     mark, not the files on disk, is what tells `lock-blur on` that the lock
+#     screen with the backdrop is the one that runs.
+#   - While the screensaver runs it saves a small picture of itself every
+#     LOCK_SNAPSHOT_EVERY ms as RUNTIME_DIR/<monitor>.jpg, with a note beside it
+#     that holds the blur level. The backdrop shows that picture, blurred, when
+#     the note is there.
+#   - With `[lock] always` on (the default) the screensaver moves its last
+#     picture to KEPT_DIR as it ends, and the backdrop falls back on that one:
+#     a lock from the lock key or the menu, with no screensaver running, then
+#     shows it too. `lock-blur on` draws one off screen for a monitor that has
+#     none yet. With `always` off the picture goes to a lock-janitor instead,
+#     which removes it once the session is unlocked, and a lock that did not
+#     come up over the screensaver shows the wallpaper.
+#   - With no note in either place the backdrop shows nothing and the
+#     wallpaper stays.
+#
+# LOCK DUE. Omarchy's idle service starts the screensaver after `idle.screensaver`
+# seconds and locks after `idle.lock` seconds, both counted from the same
+# moment. But Hyprland tells idle timers that obey inhibitors (Omarchy's does)
+# of "activity" whenever a window opens or closes, because it looks its idle
+# inhibitors over then. Omarchy's own screensaver is a layer surface and stays
+# clear of that; this one is a window, so the idle service sees activity as it
+# opens, calls its cycle off and starts over `idle.screensaver` seconds later:
+# the lock would come that much late. So the launcher tells the screensaver
+# how long after its start the lock is due (--lock-after), and the screensaver
+# asks for it then with Omarchy's own `omarchy-system-lock`, unless idle has
+# been switched off or an app holds it by then.
+#
+# A copy does not follow Omarchy's updates by itself. So `setup` (which the
+# post-update hook runs) and the launcher renew it from the new original
+# whenever that has changed, and hand the lock screen back to Omarchy when the
+# place for the addition is gone from it.
+
+LOCK_SNAPSHOT_EVERY = 1500   # ms between pictures of the screensaver
+LOCK_GRACE = 3.0             # s a janitor waits for a lock that is just coming up
+LOCK_POLL = 5.0              # s between a janitor's first looks at the lock
+LOCK_POLL_MOST = 30.0        # s between its looks once the lock has been up for a while
+LOCK_JANITOR_HOURS = 24      # a janitor gives up on a lock older than this
+LOCK_PICTURE_AT = 4.0        # s into the animation of a picture drawn off screen
+
+LOCK_LOADED_MARK = RUNTIME_DIR / "lock-screen.loaded"   # written by the backdrop when the shell creates it
+LOCK_VIEW_LOADER = "shiftingTilesBackdrop"              # id of the Loader added to LockView.qml
+
+# The Loader keeps a mistake in the backdrop out of the lock screen itself: a
+# Loader that cannot load shows nothing, where a type that cannot be resolved
+# would leave LockView.qml, and with it the password prompt, unusable.
+LOCK_VIEW_ADDITION = (
+    f"// {MARK_START}",
+    "// The Shifting Tiles screensaver, blurred, when the lock came up over it.",
+    f"// `{NAME} lock-blur off` removes this copy of the lock screen again.",
+    "Loader {",
+    f"  id: {LOCK_VIEW_LOADER}",
+    "  anchors.fill: parent",
+    f'  source: Qt.resolvedUrl("{LOCK_BACKDROP}")',
+    "}",
+    "Binding {",
+    f"  target: {LOCK_VIEW_LOADER}.item",
+    '  property: "wanted"',
+    "  value: root.loadBackground",
+    f"  when: {LOCK_VIEW_LOADER}.status === Loader.Ready",
+    "}",
+    f"// {MARK_END}",
+)
+
+
+class LockBlurError(Exception):
+    """lock-blur could not do what was asked; the message says why."""
+
+
+class LockSnapshot:
+    """The picture of one monitor's screensaver that the lock screen shows blurred.
+
+    A running screensaver writes its own to RUNTIME_DIR; KEPT_DIR holds the one
+    for a lock that comes with no screensaver running.
+    """
+
+    def __init__(self, monitor, blur=0, folder=RUNTIME_DIR):
+        self.name = re.sub(r"[^A-Za-z0-9._-]", "_", monitor or "") or "screen"
+        self.blur = blur
+        self.folder = folder
+        self.picture = folder / f"{self.name}.jpg"
+        self.note = folder / f"{self.name}.json"
+        self.keeps = False  # the picture outlives the screensaver, in KEPT_DIR
+        self.busy = False
+        self.broken = False
+
+    @property
+    def scale(self):
+        # Half size is plenty under a blur; a nearly sharp picture needs all of it.
+        return 1.0 if self.blur < 20 else 0.5
+
+    def save(self, pixbuf):
+        """Write the picture, then the note that tells the lock screen it is there.
+
+        Runs in a thread of its own: encoding a JPEG takes longer than a frame.
+        """
+        try:
+            self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            part = self.picture.with_name(self.picture.name + ".part")
+            pixbuf.savev(str(part), "jpeg", ["quality"], ["82"])
+            os.replace(part, self.picture)
+            part = self.note.with_name(self.note.name + ".part")
+            part.write_text(json.dumps({"blur": self.blur, "written": round(time.time(), 3), "pid": os.getpid()}))
+            os.replace(part, self.note)
+        except Exception as error:  # whatever goes wrong here must not end the screensaver
+            self.broken = True
+            print(f"{NAME}: no picture for the lock screen: {error}", file=sys.stderr)
+        finally:
+            self.busy = False
+
+    def read(self):
+        """The note as a dict, or None without a picture and a whole note for it."""
+        try:
+            note = json.loads(self.note.read_text())
+        except (OSError, ValueError):
+            return None
+        return note if isinstance(note, dict) and note.get("written") and self.picture.is_file() else None
+
+    def owner(self):
+        """The process id of the screensaver that wrote the note, or None."""
+        try:
+            return int(json.loads(self.note.read_text())["pid"])
+        except (OSError, ValueError, TypeError, KeyError):
+            return None
+
+    def discard(self):
+        for path in (self.note, self.picture):
+            for target in (path, path.with_name(path.name + ".part")):
+                try:
+                    target.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def keep(self):
+        """Move the picture to KEPT_DIR, for a lock that comes with no screensaver running."""
+        if self.read() is not None:
+            kept = LockSnapshot(self.name, self.blur, KEPT_DIR)
+            try:
+                KEPT_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+                for source, target in ((self.picture, kept.picture), (self.note, kept.note)):
+                    part = target.with_name(target.name + ".part")
+                    shutil.copyfile(source, part)
+                    os.replace(part, target)
+            except OSError as error:
+                print(f"{NAME}: the picture for the lock screen was not kept: {error}", file=sys.stderr)
+        self.discard()
+
+    def hand_over(self):
+        """What becomes of the picture as the screensaver ends: kept for the next
+        lock, or left to a lock-janitor, which removes it once the session is not locked."""
+        patience = time.monotonic() + 1.0
+        while self.busy and time.monotonic() < patience:  # a picture is being written
+            time.sleep(0.02)
+        if self.keeps:
+            self.keep()
+            return
+        try:
+            subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "lock-janitor", self.name, str(os.getpid())],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        except OSError:
+            self.discard()
+
+
+def lock_snapshot_for(opts, monitor, cfg):
+    """A LockSnapshot when the lock screen is set up to show this window's screensaver, else None."""
+    if monitor is None or opts.windowed or opts.app_id != APP_ID or lock_blur_folder() is None:
+        return None
+    shot = LockSnapshot(monitor.get_connector(), lock_blur_level(cfg))
+    shot.keeps = lock_blur_always(cfg)
+    shot.discard()  # whatever an earlier run left behind
+    return shot
+
+
+def lock_blur_level(cfg):
+    lock = cfg.get("lock")
+    try:
+        level = float(lock.get("blur", 50)) if isinstance(lock, dict) else 50.0
+    except (TypeError, ValueError):
+        level = 50.0
+    return int(round(clamp(level, 0, 100)))
+
+
+def lock_blur_always(cfg):
+    """Whether every lock shows the screensaver, not just one that comes up over it."""
+    lock = cfg.get("lock")
+    return bool(lock.get("always", True)) if isinstance(lock, dict) else True
+
+
+def lock_blur_when(cfg):
+    return ("on every lock ([lock] always = true)" if lock_blur_always(cfg)
+            else "when the lock comes up over the running screensaver ([lock] always = false)")
+
+
+def omarchy_run(command, timeout=60):
+    """Run one of Omarchy's commands; one that cannot be started comes back with exit code 127."""
+    try:
+        return subprocess.run(command, capture_output=True, text=True, timeout=timeout,
+                              env=dict(os.environ, OMARCHY_PATH=str(OMARCHY_PATH)))
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return subprocess.CompletedProcess(command, 127, "", str(error))
+
+
+def said(done):
+    """What a failed command printed, as the tail of an error message."""
+    words = (done.stderr or done.stdout or "").strip()
+    return f": {words}" if words else ""
+
+
+def shell_says(*words):
+    """The Omarchy shell's answer to `omarchy-shell <words>`, or None when it gave none."""
+    done = omarchy_run(["omarchy-shell", *words], timeout=5)
+    return done.stdout.strip() if done.returncode == 0 else None
+
+
+def idle_status():
+    """What Omarchy's idle service says of itself, as a dict; empty when it gave no answer."""
+    try:
+        status = json.loads(shell_says("idle", "status") or "{}")
+    except ValueError:
+        return {}
+    return status if isinstance(status, dict) else {}
+
+
+def session_locked():
+    """True or False as the lock screen says; None when it did not answer."""
+    return {"true": True, "false": False}.get(shell_says("lock", "isLocked"))
+
+
+def lock_must_be_open():
+    """Raise unless the session is surely not locked: the lock screen is never swapped under a lock."""
+    locked = session_locked()
+    if locked:
+        raise LockBlurError("the screen is locked, and the lock screen cannot be changed under it; try again once it is unlocked")
+    # No answer from the lock screen while the shell itself answers means the
+    # shell has no working lock screen, which is the very thing to repair.
+    if locked is None and shell_says("shell", "listPlugins") is None:
+        raise LockBlurError("the Omarchy shell is not answering, so there is no telling whether the screen is locked; try again")
+
+
+def lock_copies():
+    """The user's copies of Omarchy's lock screen plugin, as (folder, made by lock-blur) pairs."""
+    found = []
+    try:
+        folders = sorted(PLUGINS_DIR.iterdir())
+    except OSError:
+        return found
+    for folder in folders:
+        if folder.name.startswith("."):
+            continue
+        try:
+            manifest = json.loads((folder / "manifest.json").read_text())
+        except (OSError, ValueError):
+            continue
+        about = manifest.get("omarchy") if isinstance(manifest, dict) else None
+        if isinstance(about, dict) and about.get("clonedFrom") == LOCK_PLUGIN:
+            found.append((folder, (folder / LOCK_STAMP).is_file()))
+    return found
+
+
+def lock_blur_folder():
+    """The copy of the lock screen that lock-blur made, or None while it is off."""
+    for folder, ours in lock_copies():
+        if ours:
+            return folder
+    return None
+
+
+def patched_lock_view(text):
+    """Omarchy's LockView.qml with the screensaver backdrop added above its blurred wallpaper."""
+    if MARK_START in text or LOCK_VIEW_LOADER in text:
+        raise LockBlurError(f"{LOCK_VIEW} already has this add-on's addition")
+    effects = list(re.finditer(r"^([ \t]*)MultiEffect \{[ \t]*$", text, re.M))
+    following = re.compile(r"^([ \t]*)MouseArea \{[ \t]*$", re.M).search(text, effects[0].end()) if len(effects) == 1 else None
+    if (following is None or following.group(1) != effects[0].group(1)
+            or not re.search(r"^[ \t]*id: root[ \t]*$", text, re.M)
+            or not re.search(r"^[ \t]*property bool loadBackground\b", text, re.M)):
+        raise LockBlurError(f"Omarchy's {LOCK_VIEW} is not laid out the way this add-on knows, so there is no safe place for the addition")
+    indent = following.group(1)
+    addition = "".join(f"{indent}{line}\n" for line in LOCK_VIEW_ADDITION)
+    return text[:following.start()] + addition + "\n" + text[following.start():]
+
+
+def lock_blur_files(lint=True):
+    """The files lock-blur puts into a copy of the lock screen, as {name: text}; checked with qmllint when there is one."""
+    try:
+        files = {LOCK_VIEW: patched_lock_view((LOCK_SOURCE / LOCK_VIEW).read_text()),
+                 LOCK_BACKDROP: LOCK_BACKDROP_SOURCE.read_text()}
+    except OSError as error:
+        raise LockBlurError(f"cannot read {error.filename}: {error.strerror}") from None
+    lint = lint and (shutil.which("qmllint") or shutil.which("qmllint6"))
+    if lint:
+        with tempfile.TemporaryDirectory(prefix=f"{NAME}-") as stage:
+            for name, text in files.items():
+                path = Path(stage) / name
+                path.write_text(text)
+                done = omarchy_run([lint, str(path)])
+                if done.returncode != 0:
+                    raise LockBlurError(f"{name} would not be valid QML after the change{said(done)}")
+    return files
+
+
+def lock_blur_digest(files):
+    """Changes whenever Omarchy's lock screen or this add-on's part of the copy does."""
+    digest = hashlib.sha256()
+    for path in sorted(path for path in LOCK_SOURCE.rglob("*") if path.is_file()):
+        digest.update(path.relative_to(LOCK_SOURCE).as_posix().encode() + b"\0" + path.read_bytes() + b"\0")
+    for name in sorted(files):
+        digest.update(name.encode() + b"\0" + files[name].encode() + b"\0")
+    return digest.hexdigest()
+
+
+def lock_blur_in_step(folder, untouched=False):
+    """True when the copy at folder was made from Omarchy's lock screen as it is now (and, on request, not edited since)."""
+    stamp = lock_stamp(folder)
+    try:
+        return (stamp.get("from") == lock_blur_digest(lock_blur_files(lint=False))
+                and (not untouched or stamp.get("files") == folder_contents(folder)))
+    except LockBlurError:
+        return False
+
+
+def lock_stamp(folder):
+    try:
+        stamp = json.loads((folder / LOCK_STAMP).read_text())
+    except (OSError, ValueError):
+        return {}
+    return stamp if isinstance(stamp, dict) else {}
+
+
+def folder_contents(folder):
+    """{relative path: digest} of every file in folder but the stamp."""
+    contents = {}
+    for path in sorted(folder.rglob("*")):
+        if path.is_file() and path.name != LOCK_STAMP:
+            contents[path.relative_to(folder).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return contents
+
+
+def write_whole(path, text):
+    """Replace path in one step, so the shell never reads half a file."""
+    part = path.with_name(f".{path.name}.part")
+    part.write_text(text)
+    os.replace(part, path)
+
+
+def shell_lists(folder, enabled=None):
+    """True when the shell knows the plugin at folder (and, on request, has it enabled or not)."""
+    try:
+        plugins = json.loads(shell_says("shell", "listPlugins") or "[]")
+    except ValueError:
+        return False
+    return any(isinstance(plugin, dict) and plugin.get("id") == folder.name
+               and (enabled is None or bool(plugin.get("enabled")) == enabled)
+               for plugin in plugins if isinstance(plugins, list))
+
+
+def lock_screen_loaded(folder, asked, patience=15.0):
+    """True once the shell runs the lock screen at folder: it has it enabled, the
+    lock screen answers, and the backdrop in it has left its mark since asked."""
+    deadline = time.monotonic() + patience
+    while time.monotonic() < deadline:
+        time.sleep(0.5)
+        try:
+            status = json.loads(shell_says("lock", "status") or "{}")
+            marked = LOCK_LOADED_MARK.stat().st_mtime >= asked - 2
+        except (OSError, ValueError):
+            continue
+        if marked and isinstance(status, dict) and "locked" in status and shell_lists(folder, enabled=True):
+            return True
+    return False
+
+
+def lock_blur_drop(folder):
+    """Remove the copy at folder with Omarchy's own command, which puts its lock screen back."""
+    untouched = lock_stamp(folder).get("files") == folder_contents(folder)
+    done = omarchy_run(["omarchy-plugin-remove", folder.name, "--yes"])
+    if done.returncode != 0 or folder.exists():
+        raise LockBlurError(f"`omarchy plugin remove {folder.name}` did not remove the copy{said(done)}")
+    # Omarchy keeps a backup of what it removes. One of a copy nobody edited
+    # holds nothing but what the next `lock-blur on` makes again.
+    kept = re.search(r"Backup at: (.+)$", done.stdout, re.M)
+    backup = Path(kept.group(1).strip()) if kept else None
+    if (untouched and backup is not None and backup.parent == PLUGINS_DIR and backup.name.startswith(f".{folder.name}.bak.")
+            and backup.is_dir() and not backup.is_symlink()):
+        shutil.rmtree(backup, ignore_errors=True)
+
+
+def lock_blur_make(files):
+    """Put a copy of Omarchy's lock screen plugin, with the backdrop in it, into the plugins folder. Returns its folder.
+
+    The copy is what `omarchy plugin clone omarchy.lock` makes (the plugin's
+    files, and a manifest with an id of its own that names the original), except
+    that it is complete when the shell first sees it and that its folder has a
+    name the shell has not loaded from: see the note at the top of this section.
+    """
+    try:
+        manifest = json.loads((LOCK_SOURCE / "manifest.json").read_text())
+    except (OSError, ValueError) as error:
+        raise LockBlurError(f"cannot read the manifest of Omarchy's lock screen: {error}") from None
+    if not isinstance(manifest, dict) or manifest.get("id") != LOCK_PLUGIN:
+        raise LockBlurError(f"{LOCK_SOURCE} does not hold the {LOCK_PLUGIN} plugin the way this add-on knows it")
+    digest = lock_blur_digest(files)
+    user = re.sub(r"[^A-Za-z0-9_-]", "", os.environ.get("USER") or "") or "user"
+    token = hashlib.sha256(f"{digest} {time.time_ns()} {os.getpid()}".encode()).hexdigest()[:6]
+    name = f"{user}.lock-{token}"
+    about = manifest.get("omarchy") if isinstance(manifest.get("omarchy"), dict) else {}
+    manifest.update(id=name, name="Lock Screen with Shifting Tiles",
+                    omarchy=dict({key: value for key, value in about.items() if key != "clonePaths"}, clonedFrom=LOCK_PLUGIN))
+    stage = None
+    try:
+        PLUGINS_DIR.mkdir(parents=True, exist_ok=True)
+        stage = Path(tempfile.mkdtemp(prefix=".shifting-tiles.", dir=PLUGINS_DIR))  # the shell skips hidden folders
+        shutil.copytree(LOCK_SOURCE, stage, dirs_exist_ok=True)
+        (stage / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        for file_name, text in files.items():
+            (stage / file_name).write_text(text)
+        (stage / LOCK_STAMP).write_text(json.dumps({"made_by": NAME, "from": digest, "files": folder_contents(stage)}) + "\n")
+        os.chmod(stage, 0o755)
+        os.rename(stage, PLUGINS_DIR / name)
+    except OSError as error:
+        if stage is not None:
+            shutil.rmtree(stage, ignore_errors=True)
+        raise LockBlurError(f"could not make the copy of the lock screen: {error}") from None
+    return PLUGINS_DIR / name
+
+
+def lock_blur_on():
+    """Make, or make anew, the copy of Omarchy's lock screen that shows the screensaver. Returns its folder."""
+    for tool in ("omarchy-shell", "omarchy-plugin-enable", "omarchy-plugin-remove"):
+        if not shutil.which(tool):
+            raise LockBlurError(f"{tool} is needed and not installed; this takes the Omarchy shell with plugins (Omarchy 4.6 or newer)")
+    files = lock_blur_files()
+    theirs = [folder for folder, ours in lock_copies() if not ours]
+    if theirs:
+        raise LockBlurError(f"you have a copy of Omarchy's lock screen of your own at {theirs[0]}, which this will not touch; "
+                            f"`omarchy plugin remove {theirs[0].name}` takes it out of the way")
+    lock_must_be_open()
+    current = lock_blur_folder()
+    if current is not None:
+        lock_blur_drop(current)
+    folder = lock_blur_make(files)
+    asked = time.time()
+    try:
+        RUNTIME_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)  # where the backdrop leaves its mark
+        LOCK_LOADED_MARK.unlink(missing_ok=True)
+    except OSError:
+        pass
+    shell_says("shell", "rescanPlugins")
+    deadline = time.monotonic() + 5.0
+    while not shell_lists(folder) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    try:
+        lock_must_be_open()  # again, right before the shell changes lock screens
+    except LockBlurError:
+        lock_blur_drop(folder)  # not enabled yet, so no lock screen changes hands
+        raise
+    done = omarchy_run(["omarchy-plugin-enable", folder.name])
+    if done.returncode == 0 and lock_screen_loaded(folder, asked):
+        return folder
+    if session_locked():
+        # Taking a lock screen away under a lock leaves the session without one.
+        raise LockBlurError(f"the Omarchy shell did not confirm the changed lock screen, and the screen is locked now; "
+                            f"`{NAME} lock-blur off` removes it once the screen is unlocked")
+    lock_blur_drop(folder)
+    raise LockBlurError(f"the Omarchy shell did not load the changed lock screen, so its own is back in place{said(done)}")
+
+
+def lock_blur_renew():
+    """Bring the copy of the lock screen in step with Omarchy's own after an update.
+
+    Returns a line to report, or None when there was nothing to do.
+    """
+    folder = lock_blur_folder()
+    if folder is None:
+        return None
+    if lock_blur_in_step(folder):
+        return None
+    try:
+        lock_blur_files()
+    except LockBlurError as error:
+        # The new lock screen has no place for the addition: better Omarchy's
+        # own than a copy of an old one.
+        try:
+            lock_must_be_open()
+            lock_blur_drop(folder)
+        except LockBlurError as second:
+            return f"the lock screen copy at {folder} is out of date and could not be removed: {second}"
+        notify("Lock screen blur turned off", "Omarchy's lock screen has changed; its own is back")
+        return f"lock screen blur turned off: {error}"
+    try:
+        lock_blur_on()
+    except LockBlurError as error:
+        return f"the lock screen copy at {folder} is out of date and was not renewed: {error}"
+    return "lock screen blur renewed from Omarchy's current lock screen"
+
+
+def add_lock_setting():
+    """Add to the settings file what it lacks of the [lock] section: all of it for
+    a file from before there was one, else the settings that have come since,
+    each with its comment. True when something was added."""
+    pattern = r"^\[lock\]\n(?:(?!\[).*\n)*"
+    try:
+        text = CONFIG_FILE.read_text()
+        have = tomllib.loads(text).get("lock")
+        section = re.search(pattern, CONFIG_TEMPLATE.read_text(), re.M)
+    except (OSError, tomllib.TOMLDecodeError):
+        return False
+    if section is None:
+        return False
+    if not isinstance(have, dict):
+        CONFIG_FILE.write_text(text.rstrip("\n") + "\n\n" + section.group(0).rstrip("\n") + "\n")
+        return True
+    if not text.endswith("\n"):
+        text += "\n"
+    mine = re.search(pattern, text, re.M)
+    new = [block.group(0) for block in re.finditer(r"(?:^#.*\n)*^(\w+)[ \t]*=.*\n", section.group(0), re.M)
+           if block.group(1) not in have]
+    if mine is None or not new:
+        return False
+    rest = text[mine.end():]
+    CONFIG_FILE.write_text(text[:mine.start()] + mine.group(0).rstrip("\n") + "\n" + "".join(new) + ("\n" if rest else "") + rest)
+    return True
+
+
+def lock_pictures_settle(cfg=None, patience=90):
+    """Have KEPT_DIR hold what the settings ask for: with the lock screen copy in
+    place and `[lock] always` on, a picture for every monitor, drawn off screen
+    for one that has none; otherwise nothing."""
+    cfg = cfg or load_config()
+    if lock_blur_folder() is None or not lock_blur_always(cfg):
+        shutil.rmtree(KEPT_DIR, ignore_errors=True)
+        return
+    level = lock_blur_level(cfg)
+    missing = []
+    for name, _, _ in monitor_sizes():
+        kept = LockSnapshot(name, level, KEPT_DIR)
+        note = kept.read()
+        if note is None or LockSnapshot(name, note.get("blur") or 0).scale != kept.scale:
+            missing.append(name)  # none yet, or one of the size for another level
+        elif note.get("blur") != level:
+            try:
+                write_whole(kept.note, json.dumps(dict(note, blur=level)))
+            except OSError:
+                pass
+    if missing:
+        try:
+            subprocess.run([sys.executable, str(Path(__file__).resolve()), "lock-picture", *missing], timeout=patience,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def cmd_lock_picture(args):
+    """Draw the screensaver once, with no window, for each monitor named (all of
+    them when none is): the picture in KEPT_DIR that the lock screen blurs when
+    it comes up with no screensaver running."""
+    _, _, _, _, _, Gsk, Gtk, *_ = gtk_modules()
+    if not Gtk.init_check():
+        print(f"{NAME}: no display to draw with", file=sys.stderr)
+        return 1
+    cfg = load_config()
+    level = lock_blur_level(cfg)
+    sizes = {name: (width, height) for name, width, height in monitor_sizes()}
+    renderer = Gsk.CairoRenderer.new()
+    renderer.realize(None)
+    drawn = 0
+    try:
+        for name in args.monitors or list(sizes):
+            width, height = sizes.get(name, (0, 0))
+            if width <= 0 or height <= 0:
+                print(f"{NAME}: no monitor {name}", file=sys.stderr)
+                continue
+            shot = LockSnapshot(name, level, KEPT_DIR)
+            scene = build_scene(cfg)
+            scene.layout_for(width, height)
+            store, _ = make_store(scene, cfg, shot.scale, scene.rng, scene.columns * scene.rows)
+            store.load_sync(store.pool)
+            t = 0.0
+            while t < LOCK_PICTURE_AT or (not scene.settled() and t < 30.0):
+                if len(store.textures) < store.pool:
+                    store.load_sync(store.pool - len(store.textures))  # no loader thread here
+                scene.update(t, width, height)
+                t += 1.0 / 30.0
+            pixbuf = capture(renderer, scene, width, height, shot.scale) if scene.settled() else None
+            if pixbuf is None:
+                print(f"{NAME}: nothing to draw for {name}", file=sys.stderr)
+                continue
+            shot.save(pixbuf)
+            if not shot.broken:
+                drawn += 1
+                print(shot.picture)
+    finally:
+        renderer.unrealize()
+    return 0 if drawn else 1
+
+
+def cmd_lock_blur(args):
+    action = args.action
+    folder = lock_blur_folder()
+    if action == "is-on":
+        return 0 if folder is not None else 1
+    switched = action == "toggle"
+    if switched:
+        action = "off" if folder is not None else "on"
+    try:
+        if action == "on":
+            created = ensure_config_file() or add_lock_setting()
+            already = folder is not None and lock_blur_in_step(folder, untouched=True)
+            if not already:
+                folder = lock_blur_on()
+            cfg = load_config()
+            lock_pictures_settle(cfg)
+            level = lock_blur_level(cfg)
+            print(f"Lock screen blur is on{' already' if already else ''}: the lock screen shows the screensaver blurred, level {level}, {lock_blur_when(cfg)}.")
+            print(f"  settings   [lock] in {CONFIG_FILE}" + ("  (added to)" if created else "") + ": blur, 0 = sharp ... 100 = as blurred as Omarchy's own; always")
+            print(f"  copy       {folder}  (Omarchy's lock screen plus {LOCK_BACKDROP})")
+            if switched:
+                notify("Lock screen blur on", f"The lock shows the screensaver, blurred (level {level})")
+        elif action == "off":
+            if folder is None:
+                print("Lock screen blur is off already.")
+            else:
+                lock_must_be_open()
+                lock_blur_drop(folder)
+                lock_pictures_settle()
+                print("Lock screen blur is off; Omarchy's own lock screen is back.")
+            if switched:
+                notify("Lock screen blur off", "Omarchy's own lock screen is back")
+        elif action == "renew":
+            add_lock_setting()
+            renewed = lock_blur_renew()
+            lock_pictures_settle()
+            print(renewed or "Nothing to renew.")
+        elif folder is None:
+            print(f"Lock screen blur is off. `{NAME} lock-blur on` makes the lock screen show the screensaver, blurred.")
+        else:
+            cfg = load_config()
+            print(f"Lock screen blur is on, level {lock_blur_level(cfg)}, {lock_blur_when(cfg)}; settings in {CONFIG_FILE}.")
+            print(f"  copy       {folder}")
+            if not lock_blur_in_step(folder):
+                print(f"  out of date: Omarchy's lock screen has changed since; `{NAME} lock-blur renew` brings it in step")
+    except LockBlurError as error:
+        print(f"{NAME}: {error}", file=sys.stderr)
+        if switched:
+            notify("Lock screen blur not changed", str(error))
+        return 1
+    return 0
+
+
+def cmd_lock_janitor(args):
+    """Started by a screensaver window as it ends: removes the picture that window
+    saved for the lock screen once the session is not locked, which is at once
+    when no lock came."""
+    shot = LockSnapshot(args.monitor)
+    deadline = time.monotonic() + LOCK_JANITOR_HOURS * 3600
+    pause = LOCK_POLL
+    time.sleep(LOCK_GRACE)
+    while shot.owner() == args.pid and time.monotonic() < deadline and session_locked() is not False:
+        time.sleep(pause)
+        pause = min(pause * 1.5, LOCK_POLL_MOST)
+    if shot.owner() == args.pid:
+        shot.discard()
+    return 0
 
 
 # --------------------------------------------------------------------------- setup
@@ -1512,6 +2296,7 @@ end
 MENU_BLOCK = f"""  // {MARK_START}
   // Style > Screensaver, added by omarchy-shifting-tiles. `omarchy-shifting-tiles unsetup` removes it.
   "style.screensaver.shifting-tiles": {{"icon":"󱄄","label":"Use Shifting Tiles","description":"On/off switch: your pictures instead of Omarchy's terminal screensaver (Preview shows it)","when":"command -v omarchy-shifting-tiles >/dev/null","checked":"omarchy-shifting-tiles is-enabled","action":"omarchy-shifting-tiles toggle"}},
+  "style.screensaver.lock-blur": {{"icon":"󰌾","label":"Blur Screensaver on Lock Screen","description":"On/off switch: the lock screen shows the screensaver, blurred, instead of the wallpaper","when":"command -v omarchy-shifting-tiles >/dev/null","checked":"omarchy-shifting-tiles lock-blur is-on","action":"omarchy-shifting-tiles lock-blur toggle"}},
   "style.screensaver.pictures": {{"icon":"󰝰","label":"Pictures Folder","description":"Pick the folder of pictures to show","when":"command -v omarchy-shifting-tiles >/dev/null","action":"omarchy-shifting-tiles pictures --select"}},
   "style.screensaver.settings": {{"icon":"󰏫","label":"Shifting Tiles Settings","description":"Edit ~/.config/omarchy-shifting-tiles/config.toml","when":"command -v omarchy-shifting-tiles >/dev/null","action":"omarchy-shifting-tiles config"}},
   "style.screensaver.preview": {{"icon":"","label":"Preview","when":"command -v omarchy-shifting-tiles >/dev/null","action":"omarchy-shifting-tiles preview"}},
@@ -1621,7 +2406,12 @@ def cmd_setup(args):
     HOOK_FILE.chmod(0o755)
     if fresh:
         TOGGLE_OFF.unlink(missing_ok=True)
+    add_lock_setting()
+    renewed = lock_blur_renew()
+    lock_pictures_settle()
     if getattr(args, "quiet", False):
+        if renewed:
+            print(f"{NAME}: {renewed}", file=sys.stderr)
         return 0
 
     cfg = load_config()
@@ -1633,6 +2423,10 @@ def cmd_setup(args):
     print(f"  PATH       {BASHRC} and {HYPRLAND_LUA} (marked blocks)")
     print(f"  menu       {MENU_FILE}: Style > Screensaver")
     print(f"  hook       {HOOK_FILE} (re-applies this after `omarchy update`)")
+    if lock_blur_folder() is not None:
+        print(f"  lock       {lock_blur_folder()} (blurred screensaver on the lock screen)" + (f": {renewed}" if renewed else ""))
+    else:
+        print(f"  lock       Omarchy's own lock screen, as before; `{NAME} lock-blur on` makes it show the screensaver, blurred")
     if not fresh and TOGGLE_OFF.exists():
         print(f"  switch     currently OFF; `{NAME} enable` turns Shifting Tiles back on")
     print(f"  pictures   {cfg['pictures']}: {len(pictures)} pictures"
@@ -1647,6 +2441,15 @@ def cmd_setup(args):
 
 
 def cmd_unsetup(_args):
+    folder = lock_blur_folder()
+    if folder is not None:
+        try:
+            lock_must_be_open()
+            lock_blur_drop(folder)
+        except LockBlurError as error:
+            print(f"{NAME}: the copy of the lock screen at {folder} is still in place: {error}\n"
+                  f"  `omarchy plugin remove {folder.name}` removes it", file=sys.stderr)
+    shutil.rmtree(KEPT_DIR, ignore_errors=True)
     for path in (OVERRIDE_LAUNCHER, BIN_DIR / NAME):
         if path.is_symlink():
             path.unlink()
@@ -1672,6 +2475,8 @@ def main(argv=None):
     run.add_argument("--seed", type=int, default=None)
     run.add_argument("--session", type=int, default=None,
                      help="a number the launcher gives every monitor's window alike, so they share the pictures out between them")
+    run.add_argument("--lock-after", type=float, default=0,
+                     help="ask Omarchy for the lock this many seconds in, unless idle is off by then; the launcher works it out")
     run.add_argument("--verbose", action="store_true")
     run.set_defaults(func=cmd_run)
 
@@ -1696,6 +2501,18 @@ def main(argv=None):
     render.add_argument("--scale", default="", help="output scale (default: first monitor)")
     render.add_argument("--seed", type=int, default=None)
     render.set_defaults(func=cmd_render)
+
+    blur = sub.add_parser("lock-blur", help="the lock screen shows the screensaver, blurred")
+    blur.add_argument("action", nargs="?", default="status", choices=("on", "off", "toggle", "status", "is-on", "renew"),
+                      help="on, off or toggle; status (the default); is-on exits 0 when on; renew after an Omarchy update")
+    blur.set_defaults(func=cmd_lock_blur)
+    janitor = sub.add_parser("lock-janitor")  # started by a screensaver window as it ends
+    janitor.add_argument("monitor")
+    janitor.add_argument("pid", type=int)
+    janitor.set_defaults(func=cmd_lock_janitor)
+    picture = sub.add_parser("lock-picture")  # started by lock-blur for a monitor that has no picture yet
+    picture.add_argument("monitors", nargs="*")
+    picture.set_defaults(func=cmd_lock_picture)
 
     setup = sub.add_parser("setup", help="install into Omarchy")
     setup.add_argument("--quiet", action="store_true", help="no report; used by the post-update hook")

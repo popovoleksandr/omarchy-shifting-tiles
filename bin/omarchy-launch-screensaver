@@ -60,9 +60,13 @@ hypr_focus_monitor() {
 # Focus each screensaver window explicitly as soon as Hyprland reports it open,
 # so keys end it rather than reaching the window behind it, and so it sees the
 # focus changes it watches for the lock screen. Hyprland normally focuses a
-# window it maps onto a shown special workspace itself; this is a safety net.
+# window it maps onto a shown special workspace itself; this is a safety net,
+# and only for a window that has not got the focus: the dispatcher also moves
+# the pointer to the middle of the window, which would look like the mouse
+# being moved.
 hypr_focus_window() {
   [[ -n $1 ]] || return 0
+  [[ $(hyprctl activewindow -j 2>/dev/null | jq -r '.address // empty' 2>/dev/null) == "0x$1" ]] && return 0
   hyprctl dispatch "hl.dsp.focus({ window = \"address:0x$1\" })" >/dev/null 2>&1 || hyprctl dispatch focuswindow "address:0x$1" >/dev/null
 }
 
@@ -109,6 +113,19 @@ wait_for_screensaver_window() {
   return 1
 }
 
+# When the lock is due, in seconds from now: `idle.lock` less `idle.screensaver`
+# of shell.json, as Omarchy's idle service works it out, and only when that
+# service is what started this script (not the menu, a key or a preview).
+# Hyprland reports a window that opens as activity to the service, which then
+# calls its lock off and starts counting again, so its lock would come
+# `idle.screensaver` seconds late. The first window asks for the lock itself.
+lock_after=0
+if [[ ${1:-} != "force" ]]; then
+  lock_after=$(OMARCHY_PATH=${OMARCHY_PATH:-/usr/share/omarchy} omarchy-shell idle status 2>/dev/null |
+    jq -r 'if .enabled and .inIdleCycle and .screensaverStarted and .lock > 0 and .screensaver > 0 and .lockDelay > 0 then .lockDelay else 0 end' 2>/dev/null)
+  [[ $lock_after =~ ^[0-9]+$ ]] || lock_after=0
+fi
+
 # Every window gets this script's process id as its --session, the one number
 # they all know: from it they split the pictures between the monitors the same
 # way, so that no picture is on two monitors at once.
@@ -116,7 +133,8 @@ while read -r m special; do
   hypr_focus_monitor "$m"
   # Share a special workspace that is already showing, like the scratchpad, so it is still open afterwards.
   workspace=${special:-special:screensaver-$m}
-  hypr_exec "$app" run --app-id org.omarchy.screensaver --monitor "$m" --session "$$"
+  hypr_exec "$app" run --app-id org.omarchy.screensaver --monitor "$m" --session "$$" --lock-after "$lock_after"
+  lock_after=0
   if wait_for_screensaver_window; then
     hypr_focus_window "$screensaver_address"
     hypr_fullscreen_window "$screensaver_address"
@@ -124,6 +142,12 @@ while read -r m special; do
 done < <(hyprctl monitors -j | jq -r '.[] | "\(.name) \(.specialWorkspace.name)"')
 
 [[ -n $focused ]] && hypr_focus_monitor "$focused"
+
+# With `lock-blur on` the lock screen is a copy of Omarchy's that shows this
+# screensaver blurred. Bring that copy in step with Omarchy's own when an
+# update has changed it and the post-update hook could not. Does nothing
+# otherwise.
+"$app" lock-blur renew >/dev/null 2>&1 &
 
 # Emptying a special workspace focuses its monitor, so the last screensaver to
 # close would take focus with it. Hand focus back to the monitor that had it
