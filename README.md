@@ -142,8 +142,12 @@ monitor in turn, starts one `omarchy-shifting-tiles run` window there with the
 Wayland app id `org.omarchy.screensaver`, and waits for Hyprland's
 `openwindow` event before moving on. Every window gets the same `--session`
 number, from which they work out the same split of the pictures between the
-monitors. Omarchy's own window rules then make the
-window fullscreen and floating, and its idle service tracks it like the stock
+monitors. Before any of that it closes whatever panel of the Omarchy shell is
+open (the network panel, a menu, the app grid): those sit on the overlay
+layer, above every window, and hold the keyboard. The window asks for
+fullscreen itself, and the launcher sets it when Hyprland did not grant it,
+which happens to a window that maps while a layer surface has the keyboard.
+Omarchy's idle service tracks it like the stock
 one: closing the windows before the lock deadline counts as activity.
 
 Each window is a GTK 4 widget that draws with the GPU through GSK. Pictures
